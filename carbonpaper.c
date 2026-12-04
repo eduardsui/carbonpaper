@@ -760,6 +760,9 @@ char *list(khash_t(fd_to_name) *hash_table, int root_len, int *written_len) {
 			if (lstat(path, &buf))
 				continue;
 
+			if (S_ISDIR(buf.st_mode))
+				buf.st_size = 0;
+
 			*written_len += snprintf(buffer + *written_len, buf_size - *written_len, "%u.%u:%o:%s\n", (unsigned int)buf.st_mtime, (unsigned int)buf.st_size, (int)(buf.st_mode), path + root_len);
 			if (buf_size - *written_len < 0x8000) {
 				buf_size += 1024 * 1024;
@@ -1290,7 +1293,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 									if (buf.st_mtime > mtime) {
 										sync = 2;
 									} else
-									if (buf.st_size < file_size) {
+									if ((buf.st_size < file_size) && ((mode & S_IFMT) != S_IFDIR)) {
 										sync = 1;
 									}
 
