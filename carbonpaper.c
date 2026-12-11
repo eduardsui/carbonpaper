@@ -505,6 +505,39 @@ int deleteFileOrDirectoryNoEvent(int inotify_fd, const char *path_buf, khash_t(f
 	return err;
 }
 
+// Remove a file, a symlink or a whole directory tree on behalf of a peer's "deleted" event
+// (a renamed / moved-away directory is announced as a single delete of the old name, and it is not empty on this side).
+// - entries modified after deleted_at are kept (and so are the directories that still contain them)
+// - hidden entries (not synced) are never touched
+// - symlinks are removed, never followed
+static int removeTreeNoEvent(const char *path, time_t deleted_at) {
+	struct stat st;
+	if (lstat(path, &st))
+		return 0;
+
+	if ((st.st_mode & S_IFMT) != S_IFDIR) {
+		if ((deleted_at) && (st.st_mtime > deleted_at))
+			return -1;
+		return unlink(path);
+	}
+
+	DIR *dir = opendir(path);
+	if (dir) {
+		struct dirent *file;
+		char child[MAX_PATH];
+		while ((file = readdir(dir))) {
+			if (file->d_name[0] == '.')
+				continue;
+			int n = snprintf(child, sizeof(child), "%s/%s", path, file->d_name);
+			if ((n < 0) || (n >= (int)sizeof(child)))
+				continue;
+			removeTreeNoEvent(child, deleted_at);
+		}
+		closedir(dir);
+	}
+	return rmdir(path);
+}
+
 int mkFullDir(int inotify_fd, const char *filename_with_path, khash_t(fd_to_name) *hash_table) {
 	char full_path[MAX_PATH];
 
@@ -715,7 +748,9 @@ int consume(struct doops_loop *loop, char *path, HANDLE filechanged, OVERLAPPED 
 				notifyEvent(loop, full_path, "write", public_key, private_key, local_public_key, local_private_key, hash_table);
 				break;
 			case FILE_ACTION_RENAMED_OLD_NAME:
-				DEBUG_PRINT("move (old name) [%s] (ignored)\n", full_path);
+				DEBUG_PRINT("move (old name) [%s]\n", full_path);
+				if (enable_file_delete)
+					notifyEvent(loop, full_path, "deleted", public_key, private_key, local_public_key, local_private_key, hash_table);
 				break;
 			case FILE_ACTION_RENAMED_NEW_NAME:
 				DEBUG_PRINT("move [%s]\n", full_path);
@@ -786,10 +821,16 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 							continue;
 						}
 						add_skip_event(path_buf);
+						// a symlink never produces IN_CLOSE_WRITE: announce it right away, the peer pulls the link target
+						if (IS_LNK(buf.st_mode))
+							notifyEvent(loop, path_buf, "created", public_key, private_key, local_public_key, local_private_key, hash_table);
 					}
 				} else
-				if (event->mask & IN_DELETE) {
-					DEBUG_PRINT("deleted [%s]\n", path_buf);
+				if (event->mask & (IN_DELETE | IN_MOVED_FROM)) {
+					// IN_MOVED_FROM: the old name of a rename (or a move out of the tree) is gone: peers must drop it,
+					// otherwise they keep it and hand it back to us at the next sync. The cache cancels the delete
+					// if the same path shows up again in this batch (e.g. "mv f f~; write f").
+					DEBUG_PRINT("%s [%s]\n", (event->mask & IN_DELETE) ? "deleted" : "moved from (old name)", path_buf);
 					remove_skip_event(path_buf);
 					if (enable_file_delete) {
 						if (to_delete_files < INOTIFY_CACHE)
@@ -1117,19 +1158,34 @@ int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_n
 		return 0;
 	}
 
+	// The temporary file must live in the same directory as the destination: a bare relative name would be created
+	// in the process working directory, and rename() fails (EXDEV) when that is another filesystem than the sync root.
+	// It starts with '.', so neither the scanner nor the event handlers ever see it.
 	char sync_file[MAX_PATH];
-
-	char *filename = strrchr(path, '/');
-	if (!filename)
-		filename = strrchr(path, '\\');
-	if (filename)
-		filename ++;
+	char *slash = strrchr(full_path, '/');
+#ifdef _WIN32
+	char *bslash = strrchr(full_path, '\\');
+	if (bslash > slash)
+		slash = bslash;
+#endif
+	if (!slash)
+		return -1;
 
 	file_write_index ++;
-	if (filename)
-		snprintf(sync_file, sizeof(sync_file), ".sync.%08x.%s", file_write_index, filename);
-	else
-		snprintf(sync_file, sizeof(sync_file), ".sync.%08x", file_write_index);
+	int sn = snprintf(sync_file, sizeof(sync_file), "%.*s/.sync.%08x.%.64s", (int)(slash - full_path), full_path, file_write_index, slash + 1);
+	if ((sn < 0) || (sn >= (int)sizeof(sync_file))) {
+		DEBUG_PRINT("path too long %s\n", full_path);
+		return -1;
+	}
+
+	// the parent directory may not exist yet (file inside a directory we have not received)
+	{
+		char parent[MAX_PATH];
+		struct stat pst;
+		snprintf(parent, sizeof(parent), "%.*s", (int)(slash - full_path), full_path);
+		if (stat(parent, &pst))
+			mkFullDir(inotify_fd, full_path, hash_table);
+	}
 
 #ifndef _WIN32
 	if ((mode & S_IFMT) == S_IFLNK) {
@@ -1589,7 +1645,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 										if ((!lstat_error) && (mtime) && (buf.st_mtime > mtime))
 											DEBUG_PRINT("local %s is newer than the remote delete, keeping it\n", full_path);
 										else
-											deleteFileOrDirectoryNoEvent(inotify_fd, full_path, hash_table);
+											removeTreeNoEvent(full_path, mtime);
 										sync = 0;
 									} else
 									if (strcmp(event_type, "attr") == 0) {
