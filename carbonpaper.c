@@ -671,7 +671,12 @@ int consume(struct doops_loop *loop, char *path, HANDLE filechanged, OVERLAPPED 
 		return -1;
 
 	DWORD bytes_transferred;
-	GetOverlappedResult(filechanged, overlapped, &bytes_transferred, FALSE);
+	if ((!GetOverlappedResult(filechanged, overlapped, &bytes_transferred, FALSE)) || (!bytes_transferred)) {
+		// buffer overflow (ERROR_NOTIFY_ENUM_DIR / 0 bytes): changes were lost, announce the whole tree instead
+		DEBUG_PRINT("change buffer overflow, rescanning\n");
+		notifyTree(loop, path, public_key, private_key, local_public_key, local_private_key, hash_table);
+		return 0;
+	}
 	FILE_NOTIFY_INFORMATION *event = (FILE_NOTIFY_INFORMATION*)change_buf;
 	char filename[MAX_PATH + 1];
 	char full_path[MAX_PATH + 1];
@@ -1083,8 +1088,9 @@ int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_n
 	mode_str[0] = 0;
 	mode_str ++;
 
-	mode_t mode = 0;
-	sscanf(mode_str, "%o", &mode);
+	unsigned int mode_u = 0;
+	sscanf(mode_str, "%o", &mode_u);
+	mode_t mode = (mode_t)mode_u;
 
 	char *path = strchr(mode_str, ':');
 	if ((!path) || (!path[0]))
@@ -1323,6 +1329,20 @@ int loadFile(const char *path, const char *filename, unsigned char *buf, int max
 	return readFile(buf, max_size, full_path);
 }
 
+// TCP is a stream: recv() may return fewer bytes than requested. Read exactly len bytes (0 on success, -1 on error/close/timeout).
+static int recv_all(int fd, void *buf, size_t len) {
+	size_t got = 0;
+	while (got < len) {
+		ssize_t n = recv(fd, (char *)buf + got, len - got, MSG_NOSIGNAL);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return -1;
+		got += (size_t)n;
+	}
+	return 0;
+}
+
 int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32], unsigned char private_key[64], unsigned char local_public_key[32], unsigned char local_private_key[32], int inotify_fd, khash_t(fd_to_name) *hash_table) {
 	unsigned char *buffer = NULL;
 	unsigned int msg_size = 0;
@@ -1359,9 +1379,19 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 	}
 #endif
 
+	// partial read of the 4-byte length prefix: get the remaining bytes
+	if ((size_t)recv_size < sizeof(msg_size)) {
+		if (recv_all(socket, (char *)&msg_size + recv_size, sizeof(msg_size) - (size_t)recv_size)) {
+			DEBUG_PRINT("incomplete length prefix\n");
+			loop_remove_io(loop, socket);
+			closeSocket(socket);
+			return -1;
+		}
+	}
+
 	msg_size = ntohl(msg_size);
 	if (msg_size == 32) {
-		if (recv(socket, (char *)host->public_key, 32, MSG_NOSIGNAL) != 32) {
+		if (recv_all(socket, (char *)host->public_key, 32)) {
 			perror("recv");
 			loop_remove_io(loop, socket);
 			closeSocket(socket);
@@ -1505,8 +1535,9 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 								}
 
 								time_t mtime = atoi(line);
-								mode_t mode = 0;
-								sscanf(mode_str, "%o", &mode);
+								unsigned int mode_u = 0;
+								sscanf(mode_str, "%o", &mode_u);
+								mode_t mode = (mode_t)mode_u;
 
 								char request_data[MAX_PATH + 5];
 								if (!makeSafePath(path, full_path, sizeof(full_path))) {
@@ -1895,6 +1926,13 @@ int main(int argc, char **argv) {
 	// makeSafePath()/list() need the root: set it before anything else can use it
 	root_path = argv[path_index];
 	root_path_len = strlen(argv[path_index]);
+	// strip trailing separators: all relative-path code assumes root_path has none ("/srv/sync/" -> "/srv/sync")
+	while ((root_path_len > 1) && ((root_path[root_path_len - 1] == '/')
+#ifdef _WIN32
+		|| (root_path[root_path_len - 1] == '\\')
+#endif
+	))
+		root_path[-- root_path_len] = 0;
 
 	scan_directory(fd, argv[path_index], hash_table);
 
@@ -1932,13 +1970,16 @@ int main(int argc, char **argv) {
 	OVERLAPPED overlapped;
 	memset(&overlapped, 0, sizeof(overlapped));
 	overlapped.hEvent = CreateEvent(NULL, FALSE, 0, NULL);
-	uint8_t change_buf[1024];
+	uint8_t change_buf[64 * 1024];
 
-	if (ReadDirectoryChangesW(filechanged, change_buf, 1024, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE, NULL, &overlapped, NULL)) {
+	if (ReadDirectoryChangesW(filechanged, change_buf, sizeof(change_buf), TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE, NULL, &overlapped, NULL)) {
 		loop_schedule(&loop, {
 			if (WaitForSingleObject(overlapped.hEvent, 10) == WAIT_OBJECT_0) {
 				consume(loop, argv[path_index], filechanged, &overlapped, change_buf, public_key, private_key, local_public_key, local_private_key, hash_table);
-				ReadDirectoryChangesW(filechanged, change_buf, 1024, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE, NULL, &overlapped, NULL);
+				// documented pattern: clear the OVERLAPPED (keeping hEvent) before re-issuing the request
+				overlapped.Internal = overlapped.InternalHigh = 0;
+				overlapped.Offset = overlapped.OffsetHigh = 0;
+				ReadDirectoryChangesW(filechanged, change_buf, sizeof(change_buf), TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE, NULL, &overlapped, NULL);
 			}
 		}, 480);
 	} else {
