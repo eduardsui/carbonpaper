@@ -41,6 +41,9 @@
 	#undef MAX_PATH
 
 	#define open(path, oflag, pmode) _open(path, (oflag) | O_BINARY, (pmode) | _S_IREAD | _S_IWRITE)
+
+	#define IS_LNK(m)		0
+	#define IS_SYNC_FILE(m)		(((m) & S_IFMT) == S_IFREG)
 #else
 	#include <netdb.h>
 	#include <netinet/in.h>
@@ -54,6 +57,9 @@
 
 	#define INOTIFY_FLAGS		IN_CREATE | IN_DELETE | IN_CLOSE_WRITE | IN_ATTRIB | IN_MOVED_TO | IN_DONT_FOLLOW | IN_EXCL_UNLINK
 	#define INOTIFY_FILE_FLAGS	IN_CLOSE_WRITE | IN_ATTRIB | IN_MOVED_TO | IN_DONT_FOLLOW | IN_EXCL_UNLINK
+
+	#define IS_LNK(m)		(((m) & S_IFMT) == S_IFLNK)
+	#define IS_SYNC_FILE(m)		((((m) & S_IFMT) == S_IFREG) || (((m) & S_IFMT) == S_IFLNK))
 #endif
 
 #include "khash.h"
@@ -74,6 +80,8 @@
 
 KHASH_MAP_INIT_INT(fd_to_name, char *)
 KHASH_MAP_INIT_INT64(inotify_ignore, unsigned int)
+// reverse index: directory path -> watch descriptor (keys are owned strdup'ed strings)
+KHASH_MAP_INIT_STR(path_to_wd, int)
 
 static char * timestamp() {
 	time_t now = time(NULL); 
@@ -109,6 +117,7 @@ static char *root_path = NULL;
 static int root_path_len = 0;
 static int enable_file_delete = 0;
 static khash_t(inotify_ignore) *ignore_io = NULL;
+static khash_t(path_to_wd) *path_map = NULL;
 
 void add_skip_event(const char *full_path) {
 	struct stat buf;
@@ -184,6 +193,8 @@ int addToBuffer(struct doops_loop *loop, struct remote_client *host, int socket,
 	return len;
 }
 
+// Lookup only. The "connect pending" state is NOT changed here: it is cleared
+// once the outgoing socket is really writable/readable (see loop_on_write and receiveData).
 struct remote_client *findHost(int sock) {
 	int i;
 	if (sock <= 0)
@@ -192,16 +203,6 @@ struct remote_client *findHost(int sock) {
 	for (i = 0; i < clients; i ++) {
 		if ((hosts[i].sock == sock) || (hosts[i].sock_accept == sock)) {
 			hosts[i].timestamp = time(NULL);
-			if ((hosts[i].sock == sock) && (hosts[i].connect_request)) {
-#ifndef _WIN32
-				int arg = fcntl(sock, F_GETFL, NULL);
-				if (arg > 0)
-					fcntl(sock, F_SETFL, arg & (~O_NONBLOCK));
-
-				hosts[i].connect_request = 0;
-				DEBUG_INFO("connected to %s:%i\n", hosts[i].hostname, hosts[i].port);
-#endif
-			}
 			return &hosts[i];
 		}
 	}
@@ -221,6 +222,7 @@ void closeSocket(int sock) {
 			hosts[i].write_buffer = 0;
 			hosts[i].write_buffer_len = 0;
 			hosts[i].have_key = 0;
+			hosts[i].connect_request = 0;
 			break;
 		}
 		if (hosts[i].sock_accept == sock) {
@@ -394,6 +396,9 @@ int notifyEvent(struct doops_loop *loop, char *path, const char *event_type, uns
 			return -1;
 		}
 		memset(&buf, 0, sizeof(buf));
+		// the file is gone: advertise the time of the deletion so that the peer
+		// does not remove a file it has modified after this moment
+		buf.st_mtime = time(NULL);
 	}
 	unsigned char buffer[MAX_PATH * 2];
 	int size = snprintf((char *)buffer, MAX_PATH * 2, "DESC\n%s:%u.%u:%o:%s\n", event_type, (unsigned int)buf.st_mtime, (unsigned int)buf.st_size, buf.st_mode, (char *)path + root_path_len + 1);
@@ -401,37 +406,91 @@ int notifyEvent(struct doops_loop *loop, char *path, const char *event_type, uns
 		return -1;	
 	int i = 0;
 	for (i = 0; i < clients; i ++) {
-		if ((hosts[i].sock > 0) && (!hosts[i].connect_request))
+		// only use a connection once its key has arrived, otherwise the event is silently dropped
+		if ((hosts[i].sock > 0) && (!hosts[i].connect_request) && (hosts[i].have_key))
 			sendData(loop, &hosts[i], hosts[i].sock, buffer, size, public_key, private_key, local_public_key, local_private_key, hosts[i].public_key, hash_table);
 		else
-		if (hosts[i].sock_accept > 0)
+		if ((hosts[i].sock_accept > 0) && (hosts[i].have_key_a))
 			sendData(loop, &hosts[i], hosts[i].sock_accept, buffer, size, public_key, private_key, local_public_key, local_private_key, hosts[i].public_key, hash_table);
 	}
 	return 0;
 }
 
+// Register (wd -> path). Keeps exactly one entry per path and one per watch descriptor:
+// - re-registering a path under a new wd (inode replaced) drops the stale old-wd entry
+// - re-registering a wd under a new path (directory moved) drops the stale old path
+static void tableSet(khash_t(fd_to_name) *hash_table, int wd, const char *path) {
+	int absent;
+	khint_t k = kh_get(fd_to_name, hash_table, wd);
+	if (k != kh_end(hash_table)) {
+		char *old = kh_value(hash_table, k);
+		if (strcmp(old, path)) {
+			khint_t ok = kh_get(path_to_wd, path_map, old);
+			if ((ok != kh_end(path_map)) && (kh_value(path_map, ok) == wd)) {
+				free((char *)kh_key(path_map, ok));
+				kh_del(path_to_wd, path_map, ok);
+			}
+		}
+		free(old);
+		kh_value(hash_table, k) = NULL;
+	}
+
+	khint_t pk = kh_get(path_to_wd, path_map, path);
+	if (pk != kh_end(path_map)) {
+		int oldwd = kh_value(path_map, pk);
+		if (oldwd != wd) {
+			khint_t ok = kh_get(fd_to_name, hash_table, oldwd);
+			if ((ok != kh_end(hash_table)) && (kh_value(hash_table, ok)) && (!strcmp(kh_value(hash_table, ok), path))) {
+				free(kh_value(hash_table, ok));
+				kh_del(fd_to_name, hash_table, ok);
+			}
+		}
+		kh_value(path_map, pk) = wd;
+	} else {
+		pk = kh_put(path_to_wd, path_map, strdup(path), &absent);
+		kh_value(path_map, pk) = wd;
+	}
+
+	k = kh_put(fd_to_name, hash_table, wd, &absent);
+	kh_value(hash_table, k) = strdup(path);
+}
+
+// forget a watch descriptor (called on IN_IGNORED, i.e. when the kernel dropped the watch)
+static void tableForget(khash_t(fd_to_name) *hash_table, int wd) {
+	khint_t k = kh_get(fd_to_name, hash_table, wd);
+	if (k == kh_end(hash_table))
+		return;
+
+	char *path = kh_value(hash_table, k);
+	if (path) {
+		khint_t pk = kh_get(path_to_wd, path_map, path);
+		// the path may already belong to a newer watch: leave that one alone
+		if ((pk != kh_end(path_map)) && (kh_value(path_map, pk) == wd)) {
+			free((char *)kh_key(path_map, pk));
+			kh_del(path_to_wd, path_map, pk);
+		}
+		free(path);
+	}
+	kh_del(fd_to_name, hash_table, k);
+}
+
 #ifdef NO_INOTIFY
 int watch(int inotify_fd, const char *path_buf, khash_t(fd_to_name) *hash_table, int flags) {
 	static int virtual_fd_watch = -1;
-	int absent;
-	khint_t k = kh_put(fd_to_name, hash_table, virtual_fd_watch, &absent);
-	if (!absent)
-		free((char *)kh_value(hash_table, k));
-	kh_value(hash_table, k) = strdup(path_buf);
 
-	virtual_fd_watch --;
+	khint_t pk = kh_get(path_to_wd, path_map, path_buf);
+	if (pk != kh_end(path_map))
+		return kh_value(path_map, pk);
 
-	return -(virtual_fd_watch + 1);
+	int wd = virtual_fd_watch --;
+	tableSet(hash_table, wd, path_buf);
+	return wd;
 }
 #else
 int watch(int inotify_fd, const char *path_buf, khash_t(fd_to_name) *hash_table, int flags) {
 	int wd = inotify_add_watch(inotify_fd, path_buf, flags);
 	if (wd >= 0) {
-		int absent;
-		khint_t k = kh_put(fd_to_name, hash_table, wd, &absent);
-		if (!absent)
-			free((char *)kh_value(hash_table, k));
-		kh_value(hash_table, k) = strdup(path_buf);
+		tableSet(hash_table, wd, path_buf);
 		return wd;
 	} else
 		perror("inotify_add_watch");
@@ -500,6 +559,8 @@ int renameFileOrDirectoryNoEvent(int inotify_fd, const char *from, const char *t
 	return err;
 }
 
+// Only directories are watched (the directory watch already reports events for its children).
+// The advertised file set (LIST) is built by walking the tree, see list().
 int scan_directory(int inotify_fd, const char *path, khash_t(fd_to_name) *hash_table) {
 	DIR *dir = opendir(path);
 	if (!dir) {
@@ -522,22 +583,46 @@ int scan_directory(int inotify_fd, const char *path, khash_t(fd_to_name) *hash_t
 			continue;
 		}
 
-
-#ifdef _WIN32
-		if (((buf.st_mode & S_IFMT) == S_IFDIR) || ((buf.st_mode & S_IFMT) == S_IFREG)) {
-#else
-		if (((buf.st_mode & S_IFMT) == S_IFDIR) || ((buf.st_mode & S_IFMT) == S_IFREG) || ((buf.st_mode & S_IFMT) == S_IFLNK)) {
-#endif
-			if ((buf.st_mode & S_IFMT) == S_IFDIR) {
-				watch(inotify_fd, path_buf, hash_table, INOTIFY_FLAGS);
-				scan_directory(inotify_fd, path_buf, hash_table);
-			} else
-			if (buf.st_size <= MAX_FILESIZE)
-				watch(inotify_fd, path_buf, hash_table, INOTIFY_FILE_FLAGS);
+		if ((buf.st_mode & S_IFMT) == S_IFDIR) {
+			watch(inotify_fd, path_buf, hash_table, INOTIFY_FLAGS);
+			scan_directory(inotify_fd, path_buf, hash_table);
 		}
 	}
 	closedir(dir);
 	return 0;
+}
+
+// Announce the whole content of a directory (used when a populated directory
+// is created / moved into the sync root: the directory event alone would only create an empty dir on the peer).
+static void notifyTree(struct doops_loop *loop, const char *path, unsigned char public_key[32], unsigned char private_key[64], unsigned char local_public_key[32], unsigned char local_private_key[32], khash_t(fd_to_name) *hash_table) {
+	DIR *dir = opendir(path);
+	if (!dir)
+		return;
+
+	char path_buf[MAX_PATH];
+	struct dirent *file;
+
+	while ((file = readdir(dir))) {
+		if ((!file->d_name) || (file->d_name[0] == '.'))
+			continue;
+
+		int n = snprintf(path_buf, sizeof(path_buf), "%s/%s", path, file->d_name);
+		if ((n < 0) || (n >= (int)sizeof(path_buf)))
+			continue;
+
+		struct stat buf;
+		if (lstat(path_buf, &buf))
+			continue;
+
+		if ((buf.st_mode & S_IFMT) == S_IFDIR) {
+			notifyEvent(loop, path_buf, "created", public_key, private_key, local_public_key, local_private_key, hash_table);
+			notifyTree(loop, path_buf, public_key, private_key, local_public_key, local_private_key, hash_table);
+		} else
+		if ((IS_SYNC_FILE(buf.st_mode)) && (buf.st_size <= MAX_FILESIZE)) {
+			notifyEvent(loop, path_buf, "created", public_key, private_key, local_public_key, local_private_key, hash_table);
+		}
+	}
+	closedir(dir);
 }
 
 void clearCache(char **to_delete, int *to_delete_files, const char *path_buf) {
@@ -609,6 +694,11 @@ int consume(struct doops_loop *loop, char *path, HANDLE filechanged, OVERLAPPED 
 			case FILE_ACTION_ADDED:
 				DEBUG_PRINT("created [%s]\n", full_path);
 				notifyEvent(loop, full_path, "created", public_key, private_key, local_public_key, local_private_key, hash_table);
+				{
+					struct stat st;
+					if ((!stat(full_path, &st)) && ((st.st_mode & S_IFMT) == S_IFDIR))
+						notifyTree(loop, full_path, public_key, private_key, local_public_key, local_private_key, hash_table);
+				}
 				break;
 			case FILE_ACTION_REMOVED:
 				DEBUG_PRINT("deleted [%s]\n", full_path);
@@ -625,6 +715,11 @@ int consume(struct doops_loop *loop, char *path, HANDLE filechanged, OVERLAPPED 
 			case FILE_ACTION_RENAMED_NEW_NAME:
 				DEBUG_PRINT("move [%s]\n", full_path);
 				notifyEvent(loop, full_path, "move", public_key, private_key, local_public_key, local_private_key, hash_table);
+				{
+					struct stat st;
+					if ((!stat(full_path, &st)) && ((st.st_mode & S_IFMT) == S_IFDIR))
+						notifyTree(loop, full_path, public_key, private_key, local_public_key, local_private_key, hash_table);
+				}
 				break;
 		}
 		if (event->NextEntryOffset) {
@@ -654,6 +749,14 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 
 	while (i < length) {
 		struct inotify_event *event = (struct inotify_event *)&events[i];
+
+		if (event->mask & IN_IGNORED) {
+			// the kernel dropped this watch (directory removed / inode gone): forget it
+			tableForget(hash_table, event->wd);
+			i += EVENT_SIZE + event->len;
+			continue;
+		}
+
 		k = kh_get(fd_to_name, hash_table, event->wd);
 		if ((event->len) && (k != kh_end(hash_table) && (event->name[0] != '.'))) {
 			snprintf(path_buf, sizeof(path_buf), "%s/%s", kh_value(hash_table, k), event->name);
@@ -669,6 +772,8 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 						DEBUG_PRINT("created [%s]\n", path_buf);
 						scan_directory(inotify_fd, path_buf, hash_table);
 						notifyEvent(loop, path_buf, "created", public_key, private_key, local_public_key, local_private_key, hash_table);
+						// the directory may already have content (mkdir -p + copy, etc)
+						notifyTree(loop, path_buf, public_key, private_key, local_public_key, local_private_key, hash_table);
 					} else {
 						if (buf.st_size > MAX_FILESIZE) {
 							DEBUG_PRINT("file too big [%s]\n", path_buf);
@@ -724,6 +829,7 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 					// remove_skip_event(path_buf);
 					DEBUG_PRINT("moved to [%s]\n", path_buf);
 					if (event->mask & IN_ISDIR) {
+						// same inode => same wd: tableSet() just updates the path of the moved directory
 						watch(inotify_fd, path_buf, hash_table, INOTIFY_FLAGS);
 						scan_directory(inotify_fd, path_buf, hash_table);
 					} else {
@@ -731,6 +837,10 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 					}
 					// if (!addCache(to_sync, &to_sync_files, INOTIFY_CACHE, path_buf))
 						notifyEvent(loop, path_buf, "move", public_key, private_key, local_public_key, local_private_key, hash_table);
+					if (event->mask & IN_ISDIR) {
+						// a populated directory moved in: announce its content too
+						notifyTree(loop, path_buf, public_key, private_key, local_public_key, local_private_key, hash_table);
+					}
 				}
 			}
 		}
@@ -743,34 +853,86 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 }
 #endif
 
-char *list(khash_t(fd_to_name) *hash_table, int root_len, int *written_len) {
-	int buf_size = 1024 * 1024;
-	khint_t k;
-	struct stat buf;
+// ---- advertised file set -------------------------------------------------
+// The LIST is built by walking the sync root, so it always reflects what is on disk
+// (new files, renamed files, content of moved-in directories) and can never contain duplicates.
 
-	char *buffer = (char *)malloc(buf_size);
-	snprintf(buffer, buf_size, "LIST\n");
+struct list_buf {
+	char *data;
+	int len;
+	int cap;
+};
 
-	*written_len = 5;
+static int list_append(struct list_buf *b, const struct stat *st, const char *rel) {
+	if (b->len > MAX_MESSAGE - 0x100000) {
+		DEBUG_PRINT("file list too big, truncated\n");
+		return -1;
+	}
+	if (b->cap - b->len < MAX_PATH + 128) {
+		int new_cap = b->cap + 1024 * 1024;
+		char *new_data = (char *)realloc(b->data, new_cap);
+		if (!new_data)
+			return -1;
+		b->data = new_data;
+		b->cap = new_cap;
+	}
+	int n = snprintf(b->data + b->len, b->cap - b->len, "%u.%u:%o:%s\n", (unsigned int)st->st_mtime, (unsigned int)st->st_size, (unsigned int)st->st_mode, rel);
+	if ((n < 0) || (n >= b->cap - b->len))
+		return -1;
+	b->len += n;
+	return 0;
+}
 
-	for (k = 0; k < kh_end(hash_table); ++k) {
-		if (kh_exist(hash_table, k)) {
-			char *path = kh_value(hash_table, k);
+static int list_walk(struct list_buf *b, const char *path) {
+	DIR *dir = opendir(path);
+	if (!dir)
+		return 0;
 
-			if (lstat(path, &buf))
-				continue;
+	char path_buf[MAX_PATH];
+	struct dirent *file;
+	int err = 0;
 
-			if (S_ISDIR(buf.st_mode))
-				buf.st_size = 0;
+	while ((!err) && ((file = readdir(dir)))) {
+		if ((!file->d_name) || (file->d_name[0] == '.'))
+			continue;
 
-			*written_len += snprintf(buffer + *written_len, buf_size - *written_len, "%u.%u:%o:%s\n", (unsigned int)buf.st_mtime, (unsigned int)buf.st_size, (int)(buf.st_mode), path + root_len);
-			if (buf_size - *written_len < 0x8000) {
-				buf_size += 1024 * 1024;
-				buffer = (char *)realloc(buffer, buf_size);
-			}
+		int n = snprintf(path_buf, sizeof(path_buf), "%s/%s", path, file->d_name);
+		if ((n < 0) || (n >= (int)sizeof(path_buf)))
+			continue;
+
+		struct stat st;
+		if (lstat(path_buf, &st))
+			continue;
+
+		if ((st.st_mode & S_IFMT) == S_IFDIR) {
+			st.st_size = 0;
+			if (list_append(b, &st, path_buf + root_path_len + 1))
+				err = -1;
+			else
+				err = list_walk(b, path_buf);
+		} else
+		if ((IS_SYNC_FILE(st.st_mode)) && (st.st_size <= MAX_FILESIZE)) {
+			if (list_append(b, &st, path_buf + root_path_len + 1))
+				err = -1;
 		}
 	}
-	return buffer;
+	closedir(dir);
+	return err;
+}
+
+char *list(khash_t(fd_to_name) *hash_table, int root_len, int *written_len) {
+	struct list_buf b;
+	b.cap = 1024 * 1024;
+	b.len = 0;
+	b.data = (char *)malloc(b.cap);
+	*written_len = 0;
+	if (!b.data)
+		return NULL;
+
+	b.len = snprintf(b.data, b.cap, "LIST\n");
+	list_walk(&b, root_path);
+	*written_len = b.len;
+	return b.data;
 }
 
 int writeFile(unsigned char *buf, int size, char *path) {
@@ -847,6 +1009,62 @@ int mkdirAuto(char *full_path, mode_t mode, int inotify_fd, khash_t(fd_to_name) 
 	return err;
 }
 
+// Build root_path/rel for a path received from a peer, rejecting anything that could escape the sync root:
+// - absolute paths, drive letters / streams (Windows)
+// - any component starting with '.' (".." / "." and hidden files such as .carbonpaper.key, which the scanner never syncs anyway)
+// - any intermediate component that is a symlink (a symlink inside the root must not redirect reads/writes/deletes outside of it)
+// Returns 1 and fills out on success, 0 if the path is rejected.
+static int makeSafePath(const char *rel, char *out, size_t outsz) {
+	if ((!rel) || (!rel[0]) || (!root_path))
+		return 0;
+
+	if ((rel[0] == '/') || (rel[0] == '\\'))
+		return 0;
+
+#ifdef _WIN32
+	if (strchr(rel, ':'))
+		return 0;
+#endif
+
+	const char *p = rel;
+	while (*p) {
+		if (*p == '.')
+			return 0;
+		while ((*p) && (*p != '/') && (*p != '\\'))
+			p ++;
+		while ((*p == '/') || (*p == '\\'))
+			p ++;
+	}
+
+	int n = snprintf(out, outsz, "%s/%s", root_path, rel);
+	if ((n < 0) || ((size_t)n >= outsz))
+		return 0;
+
+	// refuse to traverse symlinked directories
+	const char *q = rel;
+	while (*q) {
+		const char *end = q;
+		while ((*end) && (*end != '/') && (*end != '\\'))
+			end ++;
+		if (!*end)
+			break; // last component: a symlink here is a regular synced object, never followed by lstat based code
+
+		size_t cut = root_path_len + 1 + (size_t)(end - rel);
+		char saved = out[cut];
+		out[cut] = 0;
+		struct stat st;
+		int is_link = ((!lstat(out, &st)) && (IS_LNK(st.st_mode)));
+		out[cut] = saved;
+		if (is_link)
+			return 0;
+
+		q = end;
+		while ((*q == '/') || (*q == '\\'))
+			q ++;
+	}
+	return 1;
+}
+
 int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_name) *hash_table, int replace) {
 	char full_path[MAX_PATH];
 	static unsigned int file_write_index = 0;
@@ -879,10 +1097,16 @@ int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_n
 
 	int file_size = size - (file_data - (unsigned char *)line);
 	
-	snprintf(full_path, sizeof(full_path), "%s/%s", root_path, path);
+	if (!makeSafePath(path, full_path, sizeof(full_path))) {
+		DEBUG_PRINT("rejected unsafe path\n");
+		return -1;
+	}
 
+	// "newest wins": never overwrite a local file that is newer than the incoming one,
+	// whatever the message type (DATA/FILE) and whatever the mode is
+	(void)replace;
 	struct stat buf;
-	if ((!replace) && (!lstat(full_path, &buf)) && (buf.st_mtime > mtime) && (buf.st_mode == mode)) {
+	if ((!lstat(full_path, &buf)) && (buf.st_mtime > mtime)) {
 		DEBUG_PRINT("local file is newer %s (%u > %u)\n",  full_path, (unsigned int)buf.st_mtime, (unsigned int)mtime);
 		return 0;
 	}
@@ -968,8 +1192,6 @@ int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_n
 		unlink(sync_file);
 		return -1;
 	}
-
-	watch(inotify_fd, full_path, hash_table, INOTIFY_FILE_FLAGS);
 
 	add_skip_event(full_path);
 
@@ -1111,7 +1333,8 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 	struct remote_client *host = findHost(socket);
 	if ((recv_size <= 0) || (!host)) {
 #ifndef _WIN32
-		if ((host) && ((recv_errno == EWOULDBLOCK) || (recv_errno == EINPROGRESS))) {
+		// only a failed read (recv_size < 0) can mean "not connected yet"; recv_size == 0 is an orderly close
+		if ((host) && (recv_size < 0) && ((recv_errno == EWOULDBLOCK) || (recv_errno == EINPROGRESS) || ((recv_errno == ENOTCONN) && (socket == host->sock) && (host->connect_request)))) {
 			// not yet connected
 			host->timestamp = time(NULL);
 			return 0;
@@ -1123,6 +1346,18 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 		closeSocket(socket);
 		return -1;
 	}
+
+#ifndef _WIN32
+	// data arrived on the outgoing socket: the connection is really established now
+	if ((socket == host->sock) && (host->connect_request)) {
+		int arg = fcntl(socket, F_GETFL, NULL);
+		if (arg > 0)
+			fcntl(socket, F_SETFL, arg & (~O_NONBLOCK));
+
+		host->connect_request = 0;
+		DEBUG_INFO("connected to %s:%i\n", host->hostname, host->port);
+	}
+#endif
 
 	msg_size = ntohl(msg_size);
 	if (msg_size == 32) {
@@ -1201,9 +1436,12 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 				free(data);
 			} else
 			if ((memcmp(pt, "PULL", 4) == 0) && (size >= 5)) {
-				snprintf(full_path, sizeof(full_path), "%s/%s", root_path, pt + 5);
 				int fsize = -1;
-				unsigned char *file_data = readFileAuto(full_path, &fsize, "DATA");
+				unsigned char *file_data = NULL;
+				if (makeSafePath((char *)pt + 5, full_path, sizeof(full_path)))
+					file_data = readFileAuto(full_path, &fsize, "DATA");
+				else
+					DEBUG_PRINT("rejected unsafe path\n");
 				if ((file_data) && (fsize > 0)) {
 					DEBUG_PRINT("pull request %s\n", pt + 5);
 					if (sendData(loop, host, socket, file_data, fsize, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table) <= 0)
@@ -1212,9 +1450,12 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 				free(file_data);
 			} else
 			if ((memcmp(pt, "UPDT", 4) == 0) && (size >= 5)) {
-				snprintf(full_path, sizeof(full_path), "%s/%s", root_path, pt + 5);
 				int fsize = -1;
-				unsigned char *file_data = readFileAuto(full_path, &fsize, "FILE");
+				unsigned char *file_data = NULL;
+				if (makeSafePath((char *)pt + 5, full_path, sizeof(full_path)))
+					file_data = readFileAuto(full_path, &fsize, "FILE");
+				else
+					DEBUG_PRINT("rejected unsafe path\n");
 				if ((file_data) && (fsize > 0)) {
 					DEBUG_PRINT("full file sync %s\n", pt + 5);
 					if (sendData(loop, host, socket, file_data, fsize, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table) <= 0)
@@ -1268,7 +1509,11 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 								sscanf(mode_str, "%o", &mode);
 
 								char request_data[MAX_PATH + 5];
-								snprintf(full_path, sizeof(full_path), "%s/%s", root_path, path);
+								if (!makeSafePath(path, full_path, sizeof(full_path))) {
+									DEBUG_PRINT("rejected unsafe path\n");
+									line = list;
+									continue;
+								}
 
 								int sync = 0;
 								struct stat buf;
@@ -1309,13 +1554,19 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 								}
 								if (event_type) {
 									if (strcmp(event_type, "deleted") == 0) {
-										deleteFileOrDirectoryNoEvent(inotify_fd, full_path, hash_table);
+										// the event carries the time of the deletion: keep anything modified after it
+										if ((!lstat_error) && (mtime) && (buf.st_mtime > mtime))
+											DEBUG_PRINT("local %s is newer than the remote delete, keeping it\n", full_path);
+										else
+											deleteFileOrDirectoryNoEvent(inotify_fd, full_path, hash_table);
 										sync = 0;
 									} else
 									if (strcmp(event_type, "attr") == 0) {
 										if (!lstat_error) {
 											if (is_desc) {
-												chmod(full_path, mode & ~S_IFMT);
+												// chmod() follows symlinks: never apply it to a symlink
+												if (!IS_LNK(buf.st_mode))
+													chmod(full_path, mode & ~S_IFMT);
 												if (buf.st_mtime != mtime) {
 													struct timeval times[2];
 													times[0].tv_sec = mtime;
@@ -1327,7 +1578,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 													if (!lutimes(full_path, times))
 														add_skip_event(full_path);
 												}
-												if (mode != buf.st_mode) {
+												if ((mode != buf.st_mode) && (!IS_LNK(buf.st_mode))) {
 													DEBUG_PRINT("change mode %s %o => %o\n", full_path, buf.st_mode, mode);
 													if (!chmod(full_path, mode & ~S_IFMT))
 														add_skip_event(full_path);
@@ -1335,7 +1586,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 												sync = 0;
 											} else
 											if ((buf.st_mtime == mtime) && (sync)) {
-												if ((mode != buf.st_mode) && (buf.st_size == file_size) && (!chmod(full_path, mode & ~S_IFMT))) {
+												if ((mode != buf.st_mode) && (buf.st_size == file_size) && (!IS_LNK(buf.st_mode)) && (!chmod(full_path, mode & ~S_IFMT))) {
 													add_skip_event(full_path);
 													sync = 0;
 												}
@@ -1343,7 +1594,9 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 										}
 									} else
 									if (strcmp(event_type, "write") == 0) {
-										sync = 4;
+										// ask for the full file only if ours is not newer than the remote one
+										if ((lstat_error) || (buf.st_mtime <= mtime))
+											sync = 4;
 									}
 								}
 
@@ -1637,13 +1890,16 @@ int main(int argc, char **argv) {
 
 	hash_table = kh_init(fd_to_name);
 	ignore_io = kh_init(inotify_ignore);
+	path_map = kh_init(path_to_wd);
+
+	// makeSafePath()/list() need the root: set it before anything else can use it
+	root_path = argv[path_index];
+	root_path_len = strlen(argv[path_index]);
 
 	scan_directory(fd, argv[path_index], hash_table);
 
 #ifndef _WIN32
-	int absent;
-	k = kh_put(fd_to_name, hash_table, wd, &absent);
-	kh_value(hash_table, k) = strdup(argv[path_index]);
+	tableSet(hash_table, wd, argv[path_index]);
 
 	signal(SIGPIPE, SIG_IGN);
 #endif
@@ -1654,9 +1910,6 @@ int main(int argc, char **argv) {
 	loop_add_io(&loop, fd, DOOPS_READ);
 #endif
 	loop_add_io(&loop, server_socket, DOOPS_READ);
-
-	root_path = argv[path_index];
-	root_path_len = strlen(argv[path_index]);
 
 	if (hosts) {
 		loop_schedule(&loop, {
@@ -1699,8 +1952,18 @@ int main(int argc, char **argv) {
 			loop_pause_write_io(loop, sock);
 			return;
 		} else
-		if (host->connect_request) {
+		// only the OUTGOING socket can be "connecting": a writable accepted socket must not touch that state
+		if ((sock == host->sock) && (host->connect_request)) {
 #ifndef _WIN32
+			int soerr = 0;
+			socklen_t soerr_len = sizeof(soerr);
+			if ((!getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&soerr, &soerr_len)) && (soerr)) {
+				DEBUG_PRINT("connect to %s:%i failed: %s\n", host->hostname, host->port, strerror(soerr));
+				loop_remove_io(loop, sock);
+				closeSocket(sock);
+				return;
+			}
+
 			int arg = fcntl(sock, F_GETFL, NULL);
 			if (arg > 0)
 				fcntl(sock, F_SETFL, arg & (~O_NONBLOCK));
@@ -1827,12 +2090,19 @@ int main(int argc, char **argv) {
 			free((char*)kh_value(hash_table, k));
 	}
 
+	for (k = 0; k < kh_end(path_map); ++k) {
+		if (kh_exist(path_map, k))
+			free((char*)kh_key(path_map, k));
+	}
+
 	free(hosts);
 
 	kh_destroy(inotify_ignore, ignore_io);
+	kh_destroy(path_to_wd, path_map);
 	kh_destroy(fd_to_name, hash_table);
 
 	hash_table = NULL;
+	path_map = NULL;
 
 #ifdef _WIN32
 	CloseHandle(overlapped.hEvent);
