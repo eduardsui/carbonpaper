@@ -401,7 +401,7 @@ int notifyEvent(struct doops_loop *loop, char *path, const char *event_type, uns
 		buf.st_mtime = time(NULL);
 	}
 	unsigned char buffer[MAX_PATH * 2];
-	int size = snprintf((char *)buffer, MAX_PATH * 2, "DESC\n%s:%u.%u:%o:%s\n", event_type, (unsigned int)buf.st_mtime, (unsigned int)buf.st_size, buf.st_mode, (char *)path + root_path_len + 1);
+	int size = snprintf((char *)buffer, MAX_PATH * 2, "DESC\n%s:%lld.%lld:%o:%s\n", event_type, (long long)buf.st_mtime, (long long)buf.st_size, buf.st_mode, (char *)path + root_path_len + 1);
 	if ((size < 0) || (size >= MAX_PATH * 2))
 		return -1;	
 	int i = 0;
@@ -503,6 +503,13 @@ int deleteFileOrDirectoryNoEvent(int inotify_fd, const char *path_buf, khash_t(f
 	if (rmdir(path_buf))
 		err = unlink(path_buf);
 	return err;
+}
+
+// Parse a decimal mtime from the wire. 64-bit, so timestamps past 2038 survive (atoi() is limited to int).
+// Stops at the first non-digit ('.' separates the size), returns 0 on garbage. Older peers send the same
+// decimal text (as an unsigned 32-bit value), so this stays wire-compatible.
+static time_t parseMtime(const char *s) {
+	return (time_t)strtoll(s, NULL, 10);
 }
 
 // Remove a file, a symlink or a whole directory tree on behalf of a peer's "deleted" event
@@ -922,7 +929,7 @@ static int list_append(struct list_buf *b, const struct stat *st, const char *re
 		b->data = new_data;
 		b->cap = new_cap;
 	}
-	int n = snprintf(b->data + b->len, b->cap - b->len, "%u.%u:%o:%s\n", (unsigned int)st->st_mtime, (unsigned int)st->st_size, (unsigned int)st->st_mode, rel);
+	int n = snprintf(b->data + b->len, b->cap - b->len, "%lld.%lld:%o:%s\n", (long long)st->st_mtime, (long long)st->st_size, (unsigned int)st->st_mode, rel);
 	if ((n < 0) || (n >= b->cap - b->len))
 		return -1;
 	b->len += n;
@@ -1140,7 +1147,7 @@ int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_n
 	path[0] = 0;
 	path ++;
 
-	int mtime = atoi(line);
+	time_t mtime = parseMtime(line);
 
 	int file_size = size - (file_data - (unsigned char *)line);
 	
@@ -1154,7 +1161,7 @@ int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_n
 	(void)replace;
 	struct stat buf;
 	if ((!lstat(full_path, &buf)) && (buf.st_mtime > mtime)) {
-		DEBUG_PRINT("local file is newer %s (%u > %u)\n",  full_path, (unsigned int)buf.st_mtime, (unsigned int)mtime);
+		DEBUG_PRINT("local file is newer %s (%lld > %lld)\n",  full_path, (long long)buf.st_mtime, (long long)mtime);
 		return 0;
 	}
 
@@ -1275,7 +1282,7 @@ unsigned char *readFileAuto(char *path, int *size, const char *method) {
 		*size = MAX_PATH + 4096;
 		buffer = (unsigned char *)malloc(*size);
 		if (buffer) {
-			int bytes_read = snprintf((char *)buffer, 4096, "%s\n%u.%u:%o:%s\n", method, (unsigned int)buf.st_mtime, (unsigned int)buf.st_size, buf.st_mode, (char *)path + root_path_len + 1);
+			int bytes_read = snprintf((char *)buffer, 4096, "%s\n%lld.%lld:%o:%s\n", method, (long long)buf.st_mtime, (long long)buf.st_size, buf.st_mode, (char *)path + root_path_len + 1);
 			if ((bytes_read < 0) || (bytes_read >= 4096)) {
 				perror("snprintf");
 				*size = -1;
@@ -1311,7 +1318,7 @@ unsigned char *readFileAuto(char *path, int *size, const char *method) {
 	if ((*size >= 0) && (*size <= MAX_FILESIZE)) {
 		buffer = (unsigned char *)malloc(*size + 4096);
 		if (buffer) {
-			int bytes_read = snprintf((char *)buffer, 4096, "DATA\n%u.%u:%o:%s\n", (unsigned int)buf.st_mtime, (unsigned int)buf.st_size, buf.st_mode, (char *)path + root_path_len + 1);
+			int bytes_read = snprintf((char *)buffer, 4096, "DATA\n%lld.%lld:%o:%s\n", (long long)buf.st_mtime, (long long)buf.st_size, buf.st_mode, (char *)path + root_path_len + 1);
 			if ((bytes_read < 0) || (bytes_read >= 4096)) {
 				free(buffer);
 #ifndef _WIN32
@@ -1590,7 +1597,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 									continue;
 								}
 
-								time_t mtime = atoi(line);
+								time_t mtime = parseMtime(line);
 								unsigned int mode_u = 0;
 								sscanf(mode_str, "%o", &mode_u);
 								mode_t mode = (mode_t)mode_u;
@@ -1607,11 +1614,13 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 								memset(&buf, 0, sizeof(buf));
 								int lstat_error = lstat(full_path, &buf);
 
-								int file_size = 0;
+								long long file_size = 0;
 								char *ref = strchr(line, '.');
 								if ((ref) && (ref[0])) {
 									// check size
-									file_size = atoi(ref + 1);
+									file_size = strtoll(ref + 1, NULL, 10);
+									if (file_size < 0)
+										file_size = 0;
 								}
 
 
@@ -1661,7 +1670,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 													times[1].tv_sec = mtime;
 													times[1].tv_usec = 0;
 
-													DEBUG_PRINT("change mtime %s %i => %i\n", full_path, buf.st_mtime, mtime);
+													DEBUG_PRINT("change mtime %s %lld => %lld\n", full_path, (long long)buf.st_mtime, (long long)mtime);
 													if (!lutimes(full_path, times))
 														add_skip_event(full_path);
 												}
