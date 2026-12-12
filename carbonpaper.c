@@ -72,6 +72,16 @@
 #define INOTIFY_CACHE		1024
 
 #define MAX_MESSAGE		0x48000000
+// Until a connection has delivered one correctly signed message, its peer is unauthenticated (only the source IP
+// was checked): such a connection may not even announce a message larger than this.
+#define PREAUTH_MAX_MESSAGE	0x100000
+// receive buffers start small and grow as bytes really arrive, never by what the length prefix claims
+#define RX_INITIAL_CAP		0x10000
+// a message that stops making progress for this long (seconds) gets its connection dropped
+#define RX_STALL_TIMEOUT	30
+#ifndef MSG_DONTWAIT
+	#define MSG_DONTWAIT		0
+#endif
 #define MAX_FILESIZE	(MAX_MESSAGE - 0x400)
 #define MAX_PATH		4096
 
@@ -89,6 +99,18 @@ static char * timestamp() {
 	time[strlen(time)-1] = '\0'; // Remove \n
 	return time;
 }
+
+// incremental (non-blocking) receive state of one connection
+struct rx_state {
+	unsigned char hdr[4];		// 4-byte length prefix, as far as received
+	unsigned int hdr_len;
+	unsigned char *buf;		// message body, grown as data arrives
+	unsigned int cap;
+	unsigned int size;		// announced body size
+	unsigned int got;
+	int authed;			// this connection has delivered a validly signed message
+	time_t last_rx;			// last time bytes arrived (stall detection)
+};
 
 struct remote_client {
 	int sock;
@@ -109,6 +131,9 @@ struct remote_client {
 
 	int have_key;
 	int have_key_a;
+
+	struct rx_state rx;		// state for sock
+	struct rx_state rx_a;		// state for sock_accept
 };
 
 static struct remote_client *hosts = NULL;
@@ -223,6 +248,8 @@ void closeSocket(int sock) {
 			hosts[i].write_buffer_len = 0;
 			hosts[i].have_key = 0;
 			hosts[i].connect_request = 0;
+			free(hosts[i].rx.buf);
+			memset(&hosts[i].rx, 0, sizeof(hosts[i].rx));
 			break;
 		}
 		if (hosts[i].sock_accept == sock) {
@@ -231,6 +258,8 @@ void closeSocket(int sock) {
 			hosts[i].write_buffer_a = 0;
 			hosts[i].write_buffer_len_a = 0;
 			hosts[i].have_key_a = 0;
+			free(hosts[i].rx_a.buf);
+			memset(&hosts[i].rx_a, 0, sizeof(hosts[i].rx_a));
 			break;
 		}
 	}
@@ -351,6 +380,14 @@ int decryptVerify(unsigned char *ct, unsigned char *pt, int size, unsigned char 
 	return body - NONCE_SIZE;
 }
 #endif
+
+// Signature check only (no decryption, no allocation): lets receiveData reject a forged message
+// before it spends memory on the plaintext.
+static int verifySignature(const unsigned char *ct, int size, const unsigned char public_key[32]) {
+	if (size <= NONCE_SIZE + 64)
+		return -1;
+	return crypto_eddsa_check(ct + size - 64, public_key, ct, size - 64) ? -1 : 0;
+}
 
 int sendData(struct doops_loop *loop, struct remote_client *host, int socket, const unsigned char *data, int len, unsigned char public_key[32], unsigned char private_key[64], unsigned char local_public_key[32], unsigned char local_private_key[32], unsigned char remote_public_key[32], khash_t(fd_to_name) *hash_table) {
 	if ((socket == host->sock) ? !host->have_key : !host->have_key_a) {
@@ -1393,17 +1430,24 @@ int loadFile(const char *path, const char *filename, unsigned char *buf, int max
 }
 
 // TCP is a stream: recv() may return fewer bytes than requested. Read exactly len bytes (0 on success, -1 on error/close/timeout).
-static int recv_all(int fd, void *buf, size_t len) {
-	size_t got = 0;
-	while (got < len) {
-		ssize_t n = recv(fd, (char *)buf + got, len - got, MSG_NOSIGNAL);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			return -1;
-		got += (size_t)n;
+// Drop connections whose half-received message has made no progress for RX_STALL_TIMEOUT seconds.
+static void rxWatchdog(struct doops_loop *loop) {
+	int i;
+	time_t now = time(NULL);
+	for (i = 0; i < clients; i ++) {
+		if ((hosts[i].sock) && (hosts[i].rx.hdr_len) && (now - hosts[i].rx.last_rx > RX_STALL_TIMEOUT)) {
+			int stalled = hosts[i].sock;
+			DEBUG_PRINT("receive stalled, dropping connection\n");
+			loop_remove_io(loop, stalled);
+			closeSocket(stalled);
+		}
+		if ((hosts[i].sock_accept) && (hosts[i].rx_a.hdr_len) && (now - hosts[i].rx_a.last_rx > RX_STALL_TIMEOUT)) {
+			int stalled = hosts[i].sock_accept;
+			DEBUG_PRINT("receive stalled, dropping connection\n");
+			loop_remove_io(loop, stalled);
+			closeSocket(stalled);
+		}
 	}
-	return 0;
 }
 
 int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32], unsigned char private_key[64], unsigned char local_public_key[32], unsigned char local_private_key[32], int inotify_fd, khash_t(fd_to_name) *hash_table) {
@@ -1411,88 +1455,135 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 	unsigned int msg_size = 0;
 	char full_path[MAX_PATH];
 
-	ssize_t recv_size = recv(socket, (char *)&msg_size, sizeof(msg_size), MSG_NOSIGNAL);
-	int recv_errno = errno;
 	struct remote_client *host = findHost(socket);
-	if ((recv_size <= 0) || (!host)) {
-#ifndef _WIN32
-		// only a failed read (recv_size < 0) can mean "not connected yet"; recv_size == 0 is an orderly close
-		if ((host) && (recv_size < 0) && ((recv_errno == EWOULDBLOCK) || (recv_errno == EINPROGRESS) || ((recv_errno == ENOTCONN) && (socket == host->sock) && (host->connect_request)))) {
-			// not yet connected
-			host->timestamp = time(NULL);
-			return 0;
-		}
-#endif
-
+	if (!host) {
 		DEBUG_PRINT("cannot identify host\n");
 		loop_remove_io(loop, socket);
 		closeSocket(socket);
 		return -1;
 	}
+	struct rx_state *rx = (socket == host->sock) ? &host->rx : &host->rx_a;
+
+	// Incremental, non-blocking receive: take whatever is available, remember how far the current message got and
+	// return. A peer that stalls or lies about a length can neither block the loop nor make us allocate more than
+	// the bytes it really sends. (epoll/poll/select are level-triggered: leftover data wakes us again.)
+	int complete = 0;
+	int budget = 32;
+#ifdef _WIN32
+	budget = 1;	// no MSG_DONTWAIT here: exactly one recv per readiness event
+#endif
+	while ((budget --) > 0) {
+		ssize_t recv_size;
+		if (rx->hdr_len < sizeof(rx->hdr)) {
+			recv_size = recv(socket, (char *)rx->hdr + rx->hdr_len, sizeof(rx->hdr) - rx->hdr_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+		} else {
+			if (rx->got == rx->cap) {
+				unsigned int new_cap = rx->cap ? rx->cap * 2 : RX_INITIAL_CAP;
+				if (new_cap > rx->size)
+					new_cap = rx->size;
+				unsigned char *grown = (unsigned char *)realloc(rx->buf, new_cap);
+				if (!grown) {
+					perror("malloc");
+					loop_remove_io(loop, socket);
+					closeSocket(socket);
+					return -1;
+				}
+				rx->buf = grown;
+				rx->cap = new_cap;
+			}
+			recv_size = recv(socket, (char *)rx->buf + rx->got, rx->cap - rx->got, MSG_NOSIGNAL | MSG_DONTWAIT);
+		}
+		int recv_errno = errno;
+
+		if (recv_size <= 0) {
+#ifndef _WIN32
+			// only a failed read (recv_size < 0) can mean "nothing yet" / "not connected yet"; 0 is an orderly close
+			if (recv_size < 0) {
+				if ((recv_errno == EWOULDBLOCK) || (recv_errno == EAGAIN) || (recv_errno == EINTR))
+					break;
+				if ((recv_errno == EINPROGRESS) || ((recv_errno == ENOTCONN) && (socket == host->sock) && (host->connect_request))) {
+					host->timestamp = time(NULL);
+					return 0;
+				}
+			}
+#endif
+			DEBUG_PRINT("connection closed or recv error\n");
+			loop_remove_io(loop, socket);
+			closeSocket(socket);
+			return -1;
+		}
+		rx->last_rx = time(NULL);
 
 #ifndef _WIN32
-	// data arrived on the outgoing socket: the connection is really established now
-	if ((socket == host->sock) && (host->connect_request)) {
-		int arg = fcntl(socket, F_GETFL, NULL);
-		if (arg > 0)
-			fcntl(socket, F_SETFL, arg & (~O_NONBLOCK));
+		// data arrived on the outgoing socket: the connection is really established now
+		if ((socket == host->sock) && (host->connect_request)) {
+			int arg = fcntl(socket, F_GETFL, NULL);
+			if (arg > 0)
+				fcntl(socket, F_SETFL, arg & (~O_NONBLOCK));
 
-		host->connect_request = 0;
-		DEBUG_INFO("connected to %s:%i\n", host->hostname, host->port);
-	}
+			host->connect_request = 0;
+			DEBUG_INFO("connected to %s:%i\n", host->hostname, host->port);
+		}
 #endif
 
-	// partial read of the 4-byte length prefix: get the remaining bytes
-	if ((size_t)recv_size < sizeof(msg_size)) {
-		if (recv_all(socket, (char *)&msg_size + recv_size, sizeof(msg_size) - (size_t)recv_size)) {
-			DEBUG_PRINT("incomplete length prefix\n");
-			loop_remove_io(loop, socket);
-			closeSocket(socket);
-			return -1;
+		if (rx->hdr_len < sizeof(rx->hdr)) {
+			rx->hdr_len += (unsigned int)recv_size;
+			if (rx->hdr_len < sizeof(rx->hdr))
+				continue;
+
+			memcpy(&msg_size, rx->hdr, sizeof(msg_size));
+			msg_size = ntohl(msg_size);
+			// 32 = a bare public key; anything else must at least hold nonce + signature + 1 byte
+			unsigned int max_size = rx->authed ? MAX_MESSAGE : PREAUTH_MAX_MESSAGE;
+			if ((msg_size == 0) || (msg_size >= max_size) || ((msg_size != 32) && (msg_size < NONCE_SIZE + 64 + 1))) {
+				DEBUG_PRINT("message size %u rejected (%s)\n", msg_size, rx->authed ? "authenticated" : "not yet authenticated");
+				loop_remove_io(loop, socket);
+				closeSocket(socket);
+				return -1;
+			}
+			rx->size = msg_size;
+			rx->got = 0;
+			continue;
 		}
+
+		rx->got += (unsigned int)recv_size;
+		if (rx->got < rx->size)
+			continue;
+		complete = 1;
+		break;
 	}
 
-	msg_size = ntohl(msg_size);
+	if (!complete)
+		return 0;
+
+	// one whole message: take it out of the connection state
+	buffer = rx->buf;
+	msg_size = rx->size;
+	rx->buf = NULL;
+	rx->cap = rx->got = rx->size = 0;
+	rx->hdr_len = 0;
+
 	if (msg_size == 32) {
-		if (recv_all(socket, (char *)host->public_key, 32)) {
-			perror("recv");
-			loop_remove_io(loop, socket);
-			closeSocket(socket);
-			return -1;
-		}
+		memcpy(host->public_key, buffer, 32);
+		free(buffer);
 		if (socket == host->sock)
 			host->have_key = 1;
 		else
-			host->have_key_a = 1;		
+			host->have_key_a = 1;
 		DEBUG_PRINT("received host public key\n");
 		return sendData(loop, host, socket, (const unsigned char *)"SYNC", 4, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table);
 	}
-	if (msg_size >= MAX_MESSAGE) {
-		DEBUG_PRINT("message too big\n");
-		loop_remove_io(loop, socket);
-		closeSocket(socket);
-		return -1;
-	}
 
-	buffer = (unsigned char *)malloc(msg_size);
-	if (!buffer) {
-		perror("malloc");
+	// authenticate BEFORE allocating the plaintext
+	if (verifySignature(buffer, (int)msg_size, public_key)) {
+		free(buffer);
+		DEBUG_PRINT("signature verify failed\n");
 		loop_remove_io(loop, socket);
 		closeSocket(socket);
 		return -1;
 	}
-	unsigned int len_received = 0;
-	while (len_received < msg_size) {
-		recv_size = recv(socket, (char *)(buffer + len_received), msg_size - len_received, MSG_NOSIGNAL);
-		if (recv_size <= 0) {
-			perror("recv");
-			loop_remove_io(loop, socket);
-			closeSocket(socket);
-			free(buffer);
-			return -1;
-		}
-		len_received += recv_size;
-	}
+	rx->authed = 1;
+	unsigned int len_received = msg_size;
 
 	unsigned char *pt = (unsigned char *)malloc(msg_size + 1);
 	if (!pt) {
@@ -2013,6 +2104,11 @@ int main(int argc, char **argv) {
 	loop_add_io(&loop, fd, DOOPS_READ);
 #endif
 	loop_add_io(&loop, server_socket, DOOPS_READ);
+
+	// drop connections whose half-received message has made no progress for RX_STALL_TIMEOUT seconds
+	loop_schedule(&loop, {
+		rxWatchdog(loop);
+	}, 2000);
 
 	if (hosts) {
 		loop_schedule(&loop, {
