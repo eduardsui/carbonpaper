@@ -1695,10 +1695,220 @@ static void rxWatchdog(struct doops_loop *loop) {
 	}
 }
 
+// One decrypted, authenticated message from a peer: DESC / LIST / PULL / UPDT / DATA / FILE / PING / SYNC.
+// Everything a peer can make us parse lives here (text protocol, peer-controlled paths, modes, sizes, times).
+// `pt` is NUL terminated at pt[size] and is modified in place.
+static void handleMessage(struct doops_loop *loop, struct remote_client *host, int socket, unsigned char *pt, int size, unsigned char public_key[32], unsigned char private_key[64], unsigned char local_public_key[32], unsigned char local_private_key[32], int inotify_fd, khash_t(fd_to_name) *hash_table) {
+	char full_path[MAX_PATH];
+	int is_desc = 0;
+	if (memcmp(pt, "DESC", 4) == 0)
+		is_desc = 1;	
+
+	if (memcmp(pt, "PING", 4) == 0) {
+		sendData(loop, host, socket, (const unsigned char *)"PONG", 4, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table);
+	} else
+	if (memcmp(pt, "SYNC", 4) == 0) {
+		int data_size = 0;
+		char *data = list(hash_table, root_path_len, &data_size);
+		if (data)
+			sendData(loop, host, socket, (const unsigned char *)data, data_size, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table);
+		free(data);
+	} else
+	if ((memcmp(pt, "PULL", 4) == 0) && (size >= 5)) {
+		int fsize = -1;
+		unsigned char *file_data = NULL;
+		if (makeSafePath((char *)pt + 5, full_path, sizeof(full_path)))
+			file_data = readFileAuto(full_path, &fsize, "DATA");
+		else
+			DEBUG_PRINT("rejected unsafe path\n");
+		if ((file_data) && (fsize > 0)) {
+			DEBUG_PRINT("pull request %s\n", pt + 5);
+			if (sendData(loop, host, socket, file_data, fsize, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table) <= 0)
+				DEBUG_PRINT("send error\n");
+		}
+		free(file_data);
+	} else
+	if ((memcmp(pt, "UPDT", 4) == 0) && (size >= 5)) {
+		int fsize = -1;
+		unsigned char *file_data = NULL;
+		if (makeSafePath((char *)pt + 5, full_path, sizeof(full_path)))
+			file_data = readFileAuto(full_path, &fsize, "FILE");
+		else
+			DEBUG_PRINT("rejected unsafe path\n");
+		if ((file_data) && (fsize > 0)) {
+			DEBUG_PRINT("full file sync %s\n", pt + 5);
+			if (sendData(loop, host, socket, file_data, fsize, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table) <= 0)
+				DEBUG_PRINT("send error\n");
+		}
+		free(file_data);
+	} else
+	if ((memcmp(pt, "DATA", 4) == 0) && (size >= 5)) {
+		writeFileAuto(pt + 5, size - 5, inotify_fd, hash_table, 0);
+	} else
+	if ((memcmp(pt, "FILE", 4) == 0) && (size >= 5)) {
+		writeFileAuto(pt + 5, size - 5, inotify_fd, hash_table, 1);
+	} else
+	if (((memcmp(pt, "LIST", 4) == 0) || (is_desc)) && (size >= 5)) {
+		char *list = (char *)pt + 5;
+		char *line = list;
+		while (line) {
+			list = strchr(list, '\n');
+			if (list) {
+				list[0] = 0;
+				list ++;
+
+				char *event_type = NULL;
+				if (is_desc) {
+					char *new_line = strchr(line, ':');
+					if (new_line) {
+						event_type = line;
+						new_line[0] = 0;
+						new_line ++;
+						line = new_line;
+					}
+				}
+
+				char *mode_str = strchr(line, ':');
+				if (mode_str) {
+					mode_str[0] = 0;
+					mode_str ++;
+					
+					char *path = strchr(mode_str, ':');
+					if ((path) && (path[0])) {
+						path[0] = 0;
+						path ++;
+
+						if (!path[0]) {
+							line = list;
+							continue;
+						}
+
+						time_t mtime = parseMtime(line);
+						unsigned int mode_u = 0;
+						sscanf(mode_str, "%o", &mode_u);
+						mode_t mode = peerMode(mode_u);
+
+						char request_data[MAX_PATH + 5];
+						if (!makeSafePath(path, full_path, sizeof(full_path))) {
+							DEBUG_PRINT("rejected unsafe path\n");
+							line = list;
+							continue;
+						}
+
+						int sync = 0;
+						struct stat buf;
+						memset(&buf, 0, sizeof(buf));
+						int lstat_error = lstat(full_path, &buf);
+
+						long long file_size = 0;
+						char *ref = strchr(line, '.');
+						if ((ref) && (ref[0])) {
+							// check size
+							file_size = strtoll(ref + 1, NULL, 10);
+							if (file_size < 0)
+								file_size = 0;
+						}
+
+
+						if (lstat_error) {
+							if (((mode & S_IFMT) != S_IFDIR) || (mkdirAuto(full_path, mode & PEER_PERM_MASK, inotify_fd, hash_table)))
+								sync = 1;
+						} else {
+							if (buf.st_mtime < mtime) {
+								sync = 1;
+							} else
+							if (buf.st_mtime > mtime) {
+								sync = 2;
+							} else
+							if ((buf.st_size < file_size) && ((mode & S_IFMT) != S_IFDIR)) {
+								sync = 1;
+							}
+
+
+							if ((sync == 1) && ((buf.st_mode & S_IFMT) == S_IFDIR) && ((mode & S_IFMT) == S_IFDIR)) {
+								struct utimbuf times;
+								times.actime = mtime;
+								times.modtime = mtime;
+
+								utime(full_path, &times);
+								sync = 0;
+							}
+						}
+						if (event_type) {
+							if (strcmp(event_type, "deleted") == 0) {
+								// the event carries the time of the deletion: keep anything modified after it
+								if ((!lstat_error) && (mtime) && (buf.st_mtime > mtime))
+									DEBUG_PRINT("local %s is newer than the remote delete, keeping it\n", full_path);
+								else
+									removeTreeNoEvent(full_path, mtime);
+								sync = 0;
+							} else
+							if (strcmp(event_type, "attr") == 0) {
+								if (!lstat_error) {
+									if (is_desc) {
+										// chmod() follows symlinks: never apply it to a symlink
+										if (!IS_LNK(buf.st_mode))
+											chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS));
+										if (buf.st_mtime != mtime) {
+											struct timeval times[2];
+											times[0].tv_sec = mtime;
+											times[0].tv_usec = 0;
+											times[1].tv_sec = mtime;
+											times[1].tv_usec = 0;
+
+											DEBUG_PRINT("change mtime %s %lld => %lld\n", full_path, (long long)buf.st_mtime, (long long)mtime);
+											if (!lutimes(full_path, times))
+												add_skip_event(full_path);
+										}
+										if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (!IS_LNK(buf.st_mode))) {
+											DEBUG_PRINT("change mode %s %o => %o\n", full_path, buf.st_mode, mode);
+											if (!chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS)))
+												add_skip_event(full_path);
+										}
+										sync = 0;
+									} else
+									if ((buf.st_mtime == mtime) && (sync)) {
+										if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (buf.st_size == file_size) && (!IS_LNK(buf.st_mode)) && (!chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS)))) {
+											add_skip_event(full_path);
+											sync = 0;
+										}
+									}
+								}
+							} else
+							if (strcmp(event_type, "write") == 0) {
+								// ask for the full file only if ours is not newer than the remote one
+								if ((lstat_error) || (buf.st_mtime <= mtime))
+									sync = 4;
+							}
+						}
+
+						switch (sync) {
+							case 1:
+							case 4:
+								if (sync == 4) {
+									DEBUG_PRINT("update %s\n", path);
+									snprintf(request_data, sizeof(request_data), "UPDT\n%s", path);
+								} else {
+									DEBUG_PRINT("pull %s\n", path);
+									snprintf(request_data, sizeof(request_data), "PULL\n%s", path);
+								}
+								if (sendData(loop, host, socket, (const unsigned char *)request_data, strlen(request_data), public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table) <= 0) {
+									DEBUG_PRINT("send error\n");
+									list = NULL;
+								}
+								break;
+						}
+					}
+				}
+			}
+			line = list;
+		}
+	}
+}
+
 int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32], unsigned char private_key[64], unsigned char local_public_key[32], unsigned char local_private_key[32], int inotify_fd, khash_t(fd_to_name) *hash_table) {
 	unsigned char *buffer = NULL;
 	unsigned int msg_size = 0;
-	char full_path[MAX_PATH];
 
 	struct remote_client *host = findHost(socket);
 	if (!host) {
@@ -1858,212 +2068,8 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 		return -1;
 	} else {
 		pt[size] = 0;
-		if (size >= 4) {
-			int is_desc = 0;
-			if (memcmp(pt, "DESC", 4) == 0)
-				is_desc = 1;	
-
-			if (memcmp(pt, "PING", 4) == 0) {
-				sendData(loop, host, socket, (const unsigned char *)"PONG", 4, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table);
-			} else
-			if (memcmp(pt, "SYNC", 4) == 0) {
-				int data_size = 0;
-				char *data = list(hash_table, root_path_len, &data_size);
-				if (data)
-					sendData(loop, host, socket, (const unsigned char *)data, data_size, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table);
-				free(data);
-			} else
-			if ((memcmp(pt, "PULL", 4) == 0) && (size >= 5)) {
-				int fsize = -1;
-				unsigned char *file_data = NULL;
-				if (makeSafePath((char *)pt + 5, full_path, sizeof(full_path)))
-					file_data = readFileAuto(full_path, &fsize, "DATA");
-				else
-					DEBUG_PRINT("rejected unsafe path\n");
-				if ((file_data) && (fsize > 0)) {
-					DEBUG_PRINT("pull request %s\n", pt + 5);
-					if (sendData(loop, host, socket, file_data, fsize, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table) <= 0)
-						DEBUG_PRINT("send error\n");
-				}
-				free(file_data);
-			} else
-			if ((memcmp(pt, "UPDT", 4) == 0) && (size >= 5)) {
-				int fsize = -1;
-				unsigned char *file_data = NULL;
-				if (makeSafePath((char *)pt + 5, full_path, sizeof(full_path)))
-					file_data = readFileAuto(full_path, &fsize, "FILE");
-				else
-					DEBUG_PRINT("rejected unsafe path\n");
-				if ((file_data) && (fsize > 0)) {
-					DEBUG_PRINT("full file sync %s\n", pt + 5);
-					if (sendData(loop, host, socket, file_data, fsize, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table) <= 0)
-						DEBUG_PRINT("send error\n");
-				}
-				free(file_data);
-			} else
-			if ((memcmp(pt, "DATA", 4) == 0) && (size >= 5)) {
-				writeFileAuto(pt + 5, size - 5, inotify_fd, hash_table, 0);
-			} else
-			if ((memcmp(pt, "FILE", 4) == 0) && (size >= 5)) {
-				writeFileAuto(pt + 5, size - 5, inotify_fd, hash_table, 1);
-			} else
-			if (((memcmp(pt, "LIST", 4) == 0) || (is_desc)) && (size >= 5)) {
-				char *list = (char *)pt + 5;
-				char *line = list;
-				while (line) {
-					list = strchr(list, '\n');
-					if (list) {
-						list[0] = 0;
-						list ++;
-
-						char *event_type = NULL;
-						if (is_desc) {
-							char *new_line = strchr(line, ':');
-							if (new_line) {
-								event_type = line;
-								new_line[0] = 0;
-								new_line ++;
-								line = new_line;
-							}
-						}
-
-						char *mode_str = strchr(line, ':');
-						if (mode_str) {
-							mode_str[0] = 0;
-							mode_str ++;
-							
-							char *path = strchr(mode_str, ':');
-							if ((path) && (path[0])) {
-								path[0] = 0;
-								path ++;
-
-								if (!path[0]) {
-									line = list;
-									continue;
-								}
-
-								time_t mtime = parseMtime(line);
-								unsigned int mode_u = 0;
-								sscanf(mode_str, "%o", &mode_u);
-								mode_t mode = peerMode(mode_u);
-
-								char request_data[MAX_PATH + 5];
-								if (!makeSafePath(path, full_path, sizeof(full_path))) {
-									DEBUG_PRINT("rejected unsafe path\n");
-									line = list;
-									continue;
-								}
-
-								int sync = 0;
-								struct stat buf;
-								memset(&buf, 0, sizeof(buf));
-								int lstat_error = lstat(full_path, &buf);
-
-								long long file_size = 0;
-								char *ref = strchr(line, '.');
-								if ((ref) && (ref[0])) {
-									// check size
-									file_size = strtoll(ref + 1, NULL, 10);
-									if (file_size < 0)
-										file_size = 0;
-								}
-
-
-								if (lstat_error) {
-									if (((mode & S_IFMT) != S_IFDIR) || (mkdirAuto(full_path, mode & PEER_PERM_MASK, inotify_fd, hash_table)))
-										sync = 1;
-								} else {
-									if (buf.st_mtime < mtime) {
-										sync = 1;
-									} else
-									if (buf.st_mtime > mtime) {
-										sync = 2;
-									} else
-									if ((buf.st_size < file_size) && ((mode & S_IFMT) != S_IFDIR)) {
-										sync = 1;
-									}
-
-
-									if ((sync == 1) && ((buf.st_mode & S_IFMT) == S_IFDIR) && ((mode & S_IFMT) == S_IFDIR)) {
-										struct utimbuf times;
-										times.actime = mtime;
-										times.modtime = mtime;
-
-										utime(full_path, &times);
-										sync = 0;
-									}
-								}
-								if (event_type) {
-									if (strcmp(event_type, "deleted") == 0) {
-										// the event carries the time of the deletion: keep anything modified after it
-										if ((!lstat_error) && (mtime) && (buf.st_mtime > mtime))
-											DEBUG_PRINT("local %s is newer than the remote delete, keeping it\n", full_path);
-										else
-											removeTreeNoEvent(full_path, mtime);
-										sync = 0;
-									} else
-									if (strcmp(event_type, "attr") == 0) {
-										if (!lstat_error) {
-											if (is_desc) {
-												// chmod() follows symlinks: never apply it to a symlink
-												if (!IS_LNK(buf.st_mode))
-													chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS));
-												if (buf.st_mtime != mtime) {
-													struct timeval times[2];
-													times[0].tv_sec = mtime;
-													times[0].tv_usec = 0;
-													times[1].tv_sec = mtime;
-													times[1].tv_usec = 0;
-
-													DEBUG_PRINT("change mtime %s %lld => %lld\n", full_path, (long long)buf.st_mtime, (long long)mtime);
-													if (!lutimes(full_path, times))
-														add_skip_event(full_path);
-												}
-												if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (!IS_LNK(buf.st_mode))) {
-													DEBUG_PRINT("change mode %s %o => %o\n", full_path, buf.st_mode, mode);
-													if (!chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS)))
-														add_skip_event(full_path);
-												}
-												sync = 0;
-											} else
-											if ((buf.st_mtime == mtime) && (sync)) {
-												if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (buf.st_size == file_size) && (!IS_LNK(buf.st_mode)) && (!chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS)))) {
-													add_skip_event(full_path);
-													sync = 0;
-												}
-											}
-										}
-									} else
-									if (strcmp(event_type, "write") == 0) {
-										// ask for the full file only if ours is not newer than the remote one
-										if ((lstat_error) || (buf.st_mtime <= mtime))
-											sync = 4;
-									}
-								}
-
-								switch (sync) {
-									case 1:
-									case 4:
-										if (sync == 4) {
-											DEBUG_PRINT("update %s\n", path);
-											snprintf(request_data, sizeof(request_data), "UPDT\n%s", path);
-										} else {
-											DEBUG_PRINT("pull %s\n", path);
-											snprintf(request_data, sizeof(request_data), "PULL\n%s", path);
-										}
-										if (sendData(loop, host, socket, (const unsigned char *)request_data, strlen(request_data), public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table) <= 0) {
-											DEBUG_PRINT("send error\n");
-											list = NULL;
-										}
-										break;
-								}
-							}
-						}
-					}
-					line = list;
-				}
-			}
-		}
+		if (size >= 4)
+			handleMessage(loop, host, socket, pt, size, public_key, private_key, local_public_key, local_private_key, inotify_fd, hash_table);
 	}
 	
 	free(pt);
