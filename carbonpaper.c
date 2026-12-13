@@ -75,6 +75,15 @@
 // Until a connection has delivered one correctly signed message, its peer is unauthenticated (only the source IP
 // was checked): such a connection may not even announce a message larger than this.
 #define PREAUTH_MAX_MESSAGE	0x100000
+// Most data we queue for one connection that is not draining it (one maximum message plus slack for control
+// traffic). A peer that falls this far behind is disconnected; its next connection starts with a full resync.
+#ifndef WRITE_BUFFER_MAX
+	#define WRITE_BUFFER_MAX	(MAX_MESSAGE + 0x4000000)
+#endif
+// ignore_io is cleaned of stale inodes once it holds at least this many entries (and again whenever it doubles)
+#ifndef IGNORE_IO_PRUNE_MIN
+	#define IGNORE_IO_PRUNE_MIN	65536
+#endif
 // receive buffers start small and grow as bytes really arrive, never by what the length prefix claims
 #define RX_INITIAL_CAP		0x10000
 // a message that stops making progress for this long (seconds) gets its connection dropped
@@ -181,12 +190,76 @@ int remove_skip_event(const char *full_path) {
 	return 0;
 }
 
+// ignore_io maps inode -> mtime of files we wrote ourselves. Entries of deleted files are never removed by the event
+// handlers (the file is gone, there is no inode left to look up), so the table only grows. Periodically drop the
+// entries whose inode no longer exists in the sync tree (this also stops a recycled inode number from inheriting
+// a stale mtime).
+static khint_t ignore_io_prune_at = IGNORE_IO_PRUNE_MIN;
+
+static void collectInodes(const char *path, khash_t(inotify_ignore) *live, int depth) {
+	DIR *dir = opendir(path);
+	if (!dir)
+		return;
+
+	struct dirent *file;
+	char child[MAX_PATH];
+	while ((file = readdir(dir))) {
+		if (file->d_name[0] == '.')
+			continue;
+		int n = snprintf(child, sizeof(child), "%s/%s", path, file->d_name);
+		if ((n < 0) || (n >= (int)sizeof(child)))
+			continue;
+		struct stat st;
+		if (lstat(child, &st))
+			continue;
+		int absent;
+		kh_put(inotify_ignore, live, st.st_ino, &absent);
+		if (((st.st_mode & S_IFMT) == S_IFDIR) && (depth < 64))
+			collectInodes(child, live, depth + 1);
+	}
+	closedir(dir);
+}
+
+void pruneSkipEvents(void) {
+	if ((!ignore_io) || (!root_path) || (kh_size(ignore_io) < ignore_io_prune_at))
+		return;
+
+	khash_t(inotify_ignore) *live = kh_init(inotify_ignore);
+	if (!live)
+		return;
+	collectInodes(root_path, live, 0);
+
+	khint_t before = kh_size(ignore_io);
+	khint_t k;
+	for (k = kh_begin(ignore_io); k != kh_end(ignore_io); ++ k) {
+		if (!kh_exist(ignore_io, k))
+			continue;
+		if (kh_get(inotify_ignore, live, kh_key(ignore_io, k)) == kh_end(live))
+			kh_del(inotify_ignore, ignore_io, k);
+	}
+	kh_destroy(inotify_ignore, live);
+
+	// next pass when the table has doubled again
+	ignore_io_prune_at = kh_size(ignore_io) * 2;
+	if (ignore_io_prune_at < IGNORE_IO_PRUNE_MIN)
+		ignore_io_prune_at = IGNORE_IO_PRUNE_MIN;
+	DEBUG_PRINT("pruned skip table: %u -> %u entries\n", (unsigned int)before, (unsigned int)kh_size(ignore_io));
+}
+
 int addToBuffer(struct doops_loop *loop, struct remote_client *host, int socket, unsigned char *buffer, int len) {
 	if (!host)
 		return -1;
 
 	if (len <= 0)
 		return len;
+
+	// a peer that does not drain its connection must not make us queue data without bound
+	// (the caller drops the connection on failure; 64-bit math: pending + len can exceed INT_MAX)
+	long long pending = (host->sock == socket) ? host->write_buffer_len : host->write_buffer_len_a;
+	if (pending + len > WRITE_BUFFER_MAX) {
+		DEBUG_PRINT("send buffer limit exceeded (%lld bytes pending): dropping slow peer %s\n", pending, host->hostname);
+		return -1;
+	}
 
 	if (host->sock == socket) {
 		unsigned char *write_buffer = (unsigned char *)realloc(host->write_buffer, host->write_buffer_len + len);
@@ -825,14 +898,25 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 	int i = 0;
 	khint_t k;
 
-	char *to_delete[INOTIFY_CACHE];
+	// deletes seen in this batch (so that "delete + re-create" can cancel out); grows as needed, nothing is dropped
+	char **to_delete = NULL;
 	int to_delete_files = 0;
+	int to_delete_cap = 0;
+
+	// the kernel's event queue overflowed: events were lost, the tree has to be rescanned afterwards
+	int overflow = 0;
 
 	char *to_sync[INOTIFY_CACHE];
 	int to_sync_files = 0;
 
 	while (i < length) {
 		struct inotify_event *event = (struct inotify_event *)&events[i];
+
+		if (event->mask & IN_Q_OVERFLOW) {
+			overflow = 1;
+			i += EVENT_SIZE + event->len;
+			continue;
+		}
 
 		if (event->mask & IN_IGNORED) {
 			// the kernel dropped this watch (directory removed / inode gone): forget it
@@ -877,8 +961,23 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 					DEBUG_PRINT("%s [%s]\n", (event->mask & IN_DELETE) ? "deleted" : "moved from (old name)", path_buf);
 					remove_skip_event(path_buf);
 					if (enable_file_delete) {
-						if (to_delete_files < INOTIFY_CACHE)
-							to_delete[to_delete_files ++] = strdup(path_buf);
+						char *copy = strdup(path_buf);
+						if ((copy) && (to_delete_files == to_delete_cap)) {
+							int new_cap = to_delete_cap ? to_delete_cap * 2 : 64;
+							char **grown = (char **)realloc(to_delete, sizeof(char *) * new_cap);
+							if (grown) {
+								to_delete = grown;
+								to_delete_cap = new_cap;
+							} else {
+								free(copy);
+								copy = NULL;
+							}
+						}
+						if (copy)
+							to_delete[to_delete_files ++] = copy;
+						else
+							// out of memory: no way to cache it, announce it right away
+							notifyEvent(loop, path_buf, "deleted", public_key, private_key, local_public_key, local_private_key, hash_table);
 					}
 				} else
 				if (event->mask & IN_CLOSE_WRITE) {
@@ -937,6 +1036,16 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 		i += EVENT_SIZE + event->len;
 	}
 	notifyCache(loop, to_delete, &to_delete_files, "deleted", public_key, private_key, local_public_key, local_private_key, hash_table);
+	free(to_delete);
+
+	if (overflow) {
+		// Events were lost (new directories never got a watch, written files were never announced).
+		// Re-watch the tree and announce everything we have: peers fetch what is newer or missing.
+		// (A delete that was lost cannot be recovered this way: there is no record of deletions.)
+		DEBUG_PRINT("inotify queue overflow: events were lost, rescanning [%s]\n", root_path);
+		scan_directory(inotify_fd, root_path, hash_table);
+		notifyTree(loop, root_path, public_key, private_key, local_public_key, local_private_key, hash_table);
+	}
 	// notifyCache(loop, to_sync, &to_sync_files, "move", public_key, private_key, local_public_key, local_private_key, hash_table);
 
 	return 0;
@@ -2104,6 +2213,11 @@ int main(int argc, char **argv) {
 	loop_add_io(&loop, fd, DOOPS_READ);
 #endif
 	loop_add_io(&loop, server_socket, DOOPS_READ);
+
+	// forget stale entries of the "files we wrote ourselves" table
+	loop_schedule(&loop, {
+		pruneSkipEvents();
+	}, 30000);
 
 	// drop connections whose half-received message has made no progress for RX_STALL_TIMEOUT seconds
 	loop_schedule(&loop, {
