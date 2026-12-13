@@ -75,6 +75,11 @@
 // Until a connection has delivered one correctly signed message, its peer is unauthenticated (only the source IP
 // was checked): such a connection may not even announce a message larger than this.
 #define PREAUTH_MAX_MESSAGE	0x100000
+// A connection that has delivered a valid message within this many seconds is considered alive: a new
+// connection from the same address cannot replace it (peers exchange PING every ~5s, so silence this long = dead).
+#ifndef REPLACE_IDLE
+	#define REPLACE_IDLE		30
+#endif
 // Most data we queue for one connection that is not draining it (one maximum message plus slack for control
 // traffic). A peer that falls this far behind is disconnected; its next connection starts with a full resync.
 #ifndef WRITE_BUFFER_MAX
@@ -108,6 +113,21 @@ static char * timestamp() {
 	time[strlen(time)-1] = '\0'; // Remove \n
 	return time;
 }
+
+// Per-connection cryptographic session (see "authenticated sessions" below).
+struct session {
+	int active;				// our HELLO was generated (ephemeral key below is valid)
+	int established;		// the peer's HELLO was verified and the keys derived
+	int role;				// 0 = we opened the TCP connection (initiator), 1 = we accepted it (responder)
+	unsigned char eph_priv[32];		// wiped as soon as the keys are derived
+	unsigned char eph_pub[32];
+	unsigned char nonce[32];
+	unsigned char id[32];			// session id: binds every message to this very connection
+	unsigned char send_key[32];
+	unsigned char recv_key[32];
+	uint64_t send_ctr;
+	uint64_t recv_ctr;
+};
 
 // incremental (non-blocking) receive state of one connection
 struct rx_state {
@@ -143,6 +163,9 @@ struct remote_client {
 
 	struct rx_state rx;		// state for sock
 	struct rx_state rx_a;		// state for sock_accept
+
+	struct session ses;		// crypto session of sock
+	struct session ses_a;		// crypto session of sock_accept
 };
 
 static struct remote_client *hosts = NULL;
@@ -323,6 +346,7 @@ void closeSocket(int sock) {
 			hosts[i].connect_request = 0;
 			free(hosts[i].rx.buf);
 			memset(&hosts[i].rx, 0, sizeof(hosts[i].rx));
+			crypto_wipe(&hosts[i].ses, sizeof(hosts[i].ses));
 			break;
 		}
 		if (hosts[i].sock_accept == sock) {
@@ -333,6 +357,7 @@ void closeSocket(int sock) {
 			hosts[i].have_key_a = 0;
 			free(hosts[i].rx_a.buf);
 			memset(&hosts[i].rx_a, 0, sizeof(hosts[i].rx_a));
+			crypto_wipe(&hosts[i].ses_a, sizeof(hosts[i].ses_a));
 			break;
 		}
 	}
@@ -367,99 +392,198 @@ static int randomBytes(unsigned char *out, size_t len) {
 #endif
 }
 
-#ifdef CARBONPAPER_UNSAFE
+// ---- authenticated sessions ----------------------------------------------------------------------------------
+//
+// Every TCP connection starts with one HELLO frame in each direction:
+//
+//   "CPH2" | role (0 initiator / 1 responder) | ephemeral X25519 public key (32) | random nonce (32) | signature (64)
+//
+// signed with the shared network key (so only holders of that key can present a session key: an address alone is
+// not enough). From both HELLOs each side derives
+//   session id = H(E_init, N_init, E_resp, N_resp)      (fresh for every connection, on both sides' say)
+//   one key per direction from X25519(ephemeral keys) and the session id
+// Every later message is   counter(8) | ChaCha20(direction key, nonce = counter) ciphertext | signature(64)
+// where the signature (network key) covers H(session id, sender role, counter, ciphertext). Consequently:
+//   - a message recorded on another connection fails (other session id)
+//   - a message repeated or reordered on this connection fails (counter is strictly sequential)
+//   - a message bounced back to its sender fails (other direction, other key)
+//   - a HELLO bounced back (role / own key) or replayed (no matching signature over a fresh session) is useless
+//
+// The frame length (4 bytes, big endian) is not authenticated by itself: tampering with it makes the following
+// signature check fail or the connection die, never yields a message.
 
-#define NONCE_SIZE 0
+#define NONCE_SIZE	8		// the message counter travels in the place of the old random nonce
+#define HELLO_SIZE	133		// 4 + 1 + 32 + 32 + 64
+#define HELLO_MAGIC	"CPH2"
 
-int sharedSecret(unsigned char shared[32], unsigned char local_private_key[32], unsigned char remote_public_key[32]) {
-	crypto_x25519(shared, local_private_key, remote_public_key);
+static void putLE64(unsigned char *out, uint64_t v) {
+	int i;
+	for (i = 0; i < 8; i ++)
+		out[i] = (unsigned char)(v >> (8 * i));
+}
+
+static uint64_t getLE64(const unsigned char *in) {
+	uint64_t v = 0;
+	int i;
+	for (i = 0; i < 8; i ++)
+		v |= ((uint64_t)in[i]) << (8 * i);
+	return v;
+}
+
+static void helloDigest(unsigned char out[64], int role, const unsigned char pub[32], const unsigned char nonce[32]) {
+	static const char label[] = "carbonpaper v2 hello";
+	unsigned char r = (unsigned char)role;
+	crypto_blake2b_ctx c;
+	crypto_blake2b_init(&c, 64);
+	crypto_blake2b_update(&c, (const uint8_t *)label, sizeof(label) - 1);
+	crypto_blake2b_update(&c, &r, 1);
+	crypto_blake2b_update(&c, pub, 32);
+	crypto_blake2b_update(&c, nonce, 32);
+	crypto_blake2b_final(&c, out);
+}
+
+static void messageDigest(unsigned char out[64], const unsigned char id[32], int sender_role, uint64_t ctr, const unsigned char *ct, size_t ct_size) {
+	static const char label[] = "carbonpaper v2 message";
+	unsigned char r = (unsigned char)sender_role;
+	unsigned char c8[8];
+	putLE64(c8, ctr);
+	crypto_blake2b_ctx c;
+	crypto_blake2b_init(&c, 64);
+	crypto_blake2b_update(&c, (const uint8_t *)label, sizeof(label) - 1);
+	crypto_blake2b_update(&c, id, 32);
+	crypto_blake2b_update(&c, &r, 1);
+	crypto_blake2b_update(&c, c8, 8);
+	crypto_blake2b_update(&c, ct, ct_size);
+	crypto_blake2b_final(&c, out);
+}
+
+// Fresh ephemeral key + nonce for this connection, and the signed HELLO that announces them.
+static int sessionStart(struct session *ses, int role, unsigned char hello[HELLO_SIZE], const unsigned char private_key[64]) {
+	crypto_wipe(ses, sizeof(*ses));
+	unsigned char seed[32];
+	if ((randomBytes(seed, 32)) || (randomBytes(ses->nonce, 32)))
+		return -1;
+	crypto_blake2b(ses->eph_priv, 32, seed, 32);
+	crypto_wipe(seed, sizeof(seed));
+	crypto_x25519_public_key(ses->eph_pub, ses->eph_priv);
+	ses->role = role;
+	ses->active = 1;
+
+	unsigned char digest[64];
+	memcpy(hello, HELLO_MAGIC, 4);
+	hello[4] = (unsigned char)role;
+	memcpy(hello + 5, ses->eph_pub, 32);
+	memcpy(hello + 37, ses->nonce, 32);
+	helloDigest(digest, role, ses->eph_pub, ses->nonce);
+	crypto_eddsa_sign(hello + 69, private_key, digest, 64);
 	return 0;
 }
 
-int encrypt(const unsigned char *pt, unsigned char *ct, int size, unsigned char local_private_key[32], unsigned char remote_public_key[32], int ctr) {
-	unsigned char key[32];
-	sharedSecret(key, local_private_key, remote_public_key);
-	u8 nonce[8];
-
-	memset(nonce, 0, sizeof(nonce));
-	nonce[7] = 4;
-
-	if (!crypto_chacha20_djb(ct, pt, size, key, nonce, ctr))
-		return 0;
-	return size;
-}
-
-int encryptSign(const unsigned char *pt, unsigned char *ct, int size, unsigned char local_private_key[32], unsigned char remote_public_key[32], unsigned char private_key[64], int ctr) {
-	int enc_size = encrypt(pt, ct, size, local_private_key, remote_public_key, ctr);
-	crypto_eddsa_sign(ct + enc_size, private_key, ct, enc_size);
-	return enc_size + 64;
-}
-
-int decrypt(const unsigned char *ct, unsigned char *pt, int size, unsigned char local_private_key[32], unsigned char remote_public_key[32], int ctr) {
-	return encrypt(ct, pt, size, local_private_key, remote_public_key, ctr);
-}
-
-int decryptVerify(unsigned char *ct, unsigned char *pt, int size, unsigned char local_private_key[32], unsigned char remote_public_key[32], unsigned char public_key[32], int ctr) {
-	if (size < 64)
+// Verify the peer's HELLO and derive the session keys. Returns 0 when the session is established.
+static int sessionAccept(struct session *ses, const unsigned char *hello, const unsigned char public_key[32]) {
+	if ((!ses->active) || (ses->established))
+		return -1;
+	if (memcmp(hello, HELLO_MAGIC, 4))
 		return -1;
 
-	if (crypto_eddsa_check(ct + size - 64, public_key, ct, size - 64))
+	int peer_role = hello[4];
+	if (peer_role != 1 - ses->role)		// a HELLO of our own role (e.g. our own one reflected) is never valid
 		return -1;
 
-	return decrypt(ct, pt, size - 64, local_private_key, remote_public_key, ctr);
-}
-#else
+	const unsigned char *peer_pub = hello + 5;
+	const unsigned char *peer_nonce = hello + 37;
+	unsigned char digest[64];
+	helloDigest(digest, peer_role, peer_pub, peer_nonce);
+	if (crypto_eddsa_check(hello + 69, public_key, digest, 64))
+		return -1;
+	if ((!memcmp(peer_pub, ses->eph_pub, 32)) || (!memcmp(peer_nonce, ses->nonce, 32)))
+		return -1;
 
-#define NONCE_SIZE 8
-
-static int deriveKey(unsigned char key[32], unsigned char local_private_key[32], unsigned char remote_public_key[32]) {
 	unsigned char shared[32], acc = 0;
 	int i;
-	crypto_x25519(shared, local_private_key, remote_public_key);
+	crypto_x25519(shared, ses->eph_priv, peer_pub);
 	for (i = 0; i < 32; i ++)
 		acc |= shared[i];
-	if (!acc)
-		return -1;                       // low-order point / no key yet
-	crypto_blake2b(key, 32, shared, 32);
-	crypto_wipe(shared, 32);
+	if (!acc)					// low-order point
+		return -1;
+
+	// session id and keys, with the initiator's values always first
+	const unsigned char *e_i = (ses->role == 0) ? ses->eph_pub : peer_pub;
+	const unsigned char *n_i = (ses->role == 0) ? ses->nonce : peer_nonce;
+	const unsigned char *e_r = (ses->role == 0) ? peer_pub : ses->eph_pub;
+	const unsigned char *n_r = (ses->role == 0) ? peer_nonce : ses->nonce;
+
+	static const char id_label[] = "carbonpaper v2 session";
+	static const char key_label[] = "carbonpaper v2 keys";
+	unsigned char id_in[sizeof(id_label) - 1 + 128];
+	memcpy(id_in, id_label, sizeof(id_label) - 1);
+	memcpy(id_in + sizeof(id_label) - 1, e_i, 32);
+	memcpy(id_in + sizeof(id_label) - 1 + 32, n_i, 32);
+	memcpy(id_in + sizeof(id_label) - 1 + 64, e_r, 32);
+	memcpy(id_in + sizeof(id_label) - 1 + 96, n_r, 32);
+	crypto_blake2b(ses->id, 32, id_in, sizeof(id_in));
+
+	unsigned char key_in[sizeof(key_label) - 1 + 64], keys[64];
+	memcpy(key_in, key_label, sizeof(key_label) - 1);
+	memcpy(key_in + sizeof(key_label) - 1, shared, 32);
+	memcpy(key_in + sizeof(key_label) - 1 + 32, ses->id, 32);
+	crypto_blake2b(keys, 64, key_in, sizeof(key_in));
+
+	memcpy(ses->send_key, keys + ((ses->role == 0) ? 0 : 32), 32);	// initiator -> responder uses keys[0..32)
+	memcpy(ses->recv_key, keys + ((ses->role == 0) ? 32 : 0), 32);
+	ses->send_ctr = 0;
+	ses->recv_ctr = 0;
+	ses->established = 1;
+
+	crypto_wipe(shared, sizeof(shared));
+	crypto_wipe(key_in, sizeof(key_in));
+	crypto_wipe(keys, sizeof(keys));
+	crypto_wipe(ses->eph_priv, sizeof(ses->eph_priv));
 	return 0;
 }
 
-int encryptSign(const unsigned char *pt, unsigned char *ct, int size, unsigned char local_private_key[32], unsigned char remote_public_key[32], unsigned char private_key[64], int ctr) {
-	unsigned char key[32];
-	if (deriveKey(key, local_private_key, remote_public_key))
+// ct = counter(8) | ciphertext(size) | signature(64)
+int encryptSign(struct session *ses, const unsigned char *pt, unsigned char *ct, int size, const unsigned char private_key[64]) {
+	if ((!ses->established) || (ses->send_ctr == UINT64_MAX))
 		return -1;
-	if (randomBytes(ct, NONCE_SIZE)) {
-		crypto_wipe(key, 32);
-		return -1;
-	}
-	crypto_chacha20_djb(ct + NONCE_SIZE, pt, size, key, ct, ctr);   // ct[0..8) is the nonce
-	crypto_wipe(key, 32);
-	crypto_eddsa_sign(ct + NONCE_SIZE + size, private_key, ct, NONCE_SIZE + size);
+
+	uint64_t ctr = ses->send_ctr ++;
+	putLE64(ct, ctr);
+	crypto_chacha20_djb(ct + NONCE_SIZE, pt, size, ses->send_key, ct, 0);
+
+	unsigned char digest[64];
+	messageDigest(digest, ses->id, ses->role, ctr, ct + NONCE_SIZE, size);
+	crypto_eddsa_sign(ct + NONCE_SIZE + size, private_key, digest, 64);
 	return NONCE_SIZE + size + 64;
 }
 
-int decryptVerify(unsigned char *ct, unsigned char *pt, int size, unsigned char local_private_key[32], unsigned char remote_public_key[32], unsigned char public_key[32], int ctr) {
-	if (size <= NONCE_SIZE + 64)
+// Authenticity + freshness check only (no decryption, no allocation): the counter must be exactly the next one
+// expected from the peer, and the signature must cover this session, the peer's direction and that counter.
+// On success the counter advances (a message can be accepted once).
+static int verifyMessage(struct session *ses, const unsigned char *ct, int size, const unsigned char public_key[32]) {
+	if ((!ses->established) || (size <= NONCE_SIZE + 64))
 		return -1;
-	int body = size - 64;
-	if (crypto_eddsa_check(ct + body, public_key, ct, body))
-		return -1;
-	unsigned char key[32];
-	if (deriveKey(key, local_private_key, remote_public_key))
-		return -1;
-	crypto_chacha20_djb(pt, ct + NONCE_SIZE, body - NONCE_SIZE, key, ct, ctr);
-	crypto_wipe(key, 32);
-	return body - NONCE_SIZE;
-}
-#endif
 
-// Signature check only (no decryption, no allocation): lets receiveData reject a forged message
-// before it spends memory on the plaintext.
-static int verifySignature(const unsigned char *ct, int size, const unsigned char public_key[32]) {
-	if (size <= NONCE_SIZE + 64)
+	uint64_t ctr = getLE64(ct);
+	if (ctr != ses->recv_ctr)
 		return -1;
-	return crypto_eddsa_check(ct + size - 64, public_key, ct, size - 64) ? -1 : 0;
+
+	unsigned char digest[64];
+	messageDigest(digest, ses->id, 1 - ses->role, ctr, ct + NONCE_SIZE, size - NONCE_SIZE - 64);
+	if (crypto_eddsa_check(ct + size - 64, public_key, digest, 64))
+		return -1;
+
+	ses->recv_ctr ++;
+	return 0;
+}
+
+// Only after verifyMessage() succeeded.
+static int decryptMessage(struct session *ses, const unsigned char *ct, unsigned char *pt, int size) {
+	int body = size - NONCE_SIZE - 64;
+	if (body <= 0)
+		return -1;
+	crypto_chacha20_djb(pt, ct + NONCE_SIZE, body, ses->recv_key, ct, 0);
+	return body;
 }
 
 int sendData(struct doops_loop *loop, struct remote_client *host, int socket, const unsigned char *data, int len, unsigned char public_key[32], unsigned char private_key[64], unsigned char local_public_key[32], unsigned char local_private_key[32], unsigned char remote_public_key[32], khash_t(fd_to_name) *hash_table) {
@@ -479,7 +603,8 @@ int sendData(struct doops_loop *loop, struct remote_client *host, int socket, co
 
 	*(int *)buffer = htonl(msg_size - sizeof(int));
 
-	if (encryptSign(data, buffer + sizeof(int), len, local_private_key, remote_public_key, private_key, 0) <= 0) {
+	struct session *ses = (socket == host->sock) ? &host->ses : &host->ses_a;
+	if (encryptSign(ses, data, buffer + sizeof(int), len, private_key) <= 0) {
 		DEBUG_PRINT("encryption error\n");
 		free(buffer);
 		loop_remove_io(loop, socket);
@@ -620,6 +745,16 @@ int deleteFileOrDirectoryNoEvent(int inotify_fd, const char *path_buf, khash_t(f
 // decimal text (as an unsigned 32-bit value), so this stays wire-compatible.
 static time_t parseMtime(const char *s) {
 	return (time_t)strtoll(s, NULL, 10);
+}
+
+// A peer decides the permission bits (rwx for user / group / other) of what it syncs to us, and nothing else:
+// setuid, setgid and sticky bits are never taken from the wire (a peer must not be able to create privileged files
+// or setgid directories on this machine). The file type bits (S_IFMT) are kept: they say what the entry is.
+#define PEER_PERM_MASK	0777
+#define LOCAL_SPECIAL_BITS	07000
+
+static mode_t peerMode(unsigned int wire_mode) {
+	return (mode_t)((wire_mode & S_IFMT) | (wire_mode & PEER_PERM_MASK));
 }
 
 // Remove a file, a symlink or a whole directory tree on behalf of a peer's "deleted" event
@@ -1189,6 +1324,7 @@ int readFile(unsigned char *buf, int size, char *path) {
 }
 
 int mkdirAuto(char *full_path, mode_t mode, int inotify_fd, khash_t(fd_to_name) *hash_table) {
+	mode &= PEER_PERM_MASK;
 #ifdef _WIN32
 	int err = mkdir(full_path);
 #else
@@ -1284,7 +1420,7 @@ int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_n
 
 	unsigned int mode_u = 0;
 	sscanf(mode_str, "%o", &mode_u);
-	mode_t mode = (mode_t)mode_u;
+	mode_t mode = peerMode(mode_u);
 
 	char *path = strchr(mode_str, ':');
 	if ((!path) || (!path[0]))
@@ -1365,7 +1501,7 @@ int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_n
 	} else
 #endif
 	{
-		int fd = open(sync_file, O_WRONLY | O_CREAT | O_TRUNC, mode);
+		int fd = open(sync_file, O_WRONLY | O_CREAT | O_TRUNC, mode & PEER_PERM_MASK);
 		if (fd < 0) {
 			perror("open");
 			return -1;
@@ -1642,9 +1778,11 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 
 			memcpy(&msg_size, rx->hdr, sizeof(msg_size));
 			msg_size = ntohl(msg_size);
-			// 32 = a bare public key; anything else must at least hold nonce + signature + 1 byte
+			// before the handshake the only acceptable frame is a HELLO; afterwards a message is at least
+			// counter + 1 byte + signature, and a HELLO is never acceptable again
 			unsigned int max_size = rx->authed ? MAX_MESSAGE : PREAUTH_MAX_MESSAGE;
-			if ((msg_size == 0) || (msg_size >= max_size) || ((msg_size != 32) && (msg_size < NONCE_SIZE + 64 + 1))) {
+			int established = (socket == host->sock) ? host->have_key : host->have_key_a;
+			if ((msg_size == 0) || (msg_size >= max_size) || ((!established) && (msg_size != HELLO_SIZE)) || ((established) && (msg_size < NONCE_SIZE + 64 + 1))) {
 				DEBUG_PRINT("message size %u rejected (%s)\n", msg_size, rx->authed ? "authenticated" : "not yet authenticated");
 				loop_remove_io(loop, socket);
 				closeSocket(socket);
@@ -1672,21 +1810,28 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 	rx->cap = rx->got = rx->size = 0;
 	rx->hdr_len = 0;
 
-	if (msg_size == 32) {
-		memcpy(host->public_key, buffer, 32);
+	struct session *ses = (socket == host->sock) ? &host->ses : &host->ses_a;
+	if (!ses->established) {
+		int bad = (msg_size != HELLO_SIZE) || (sessionAccept(ses, buffer, public_key));
 		free(buffer);
+		if (bad) {
+			DEBUG_PRINT("handshake failed (bad or unsigned HELLO)\n");
+			loop_remove_io(loop, socket);
+			closeSocket(socket);
+			return -1;
+		}
 		if (socket == host->sock)
 			host->have_key = 1;
 		else
 			host->have_key_a = 1;
-		DEBUG_PRINT("received host public key\n");
+		DEBUG_PRINT("session established\n");
 		return sendData(loop, host, socket, (const unsigned char *)"SYNC", 4, public_key, private_key, local_public_key, local_private_key, host->public_key, hash_table);
 	}
 
 	// authenticate BEFORE allocating the plaintext
-	if (verifySignature(buffer, (int)msg_size, public_key)) {
+	if (verifyMessage(ses, buffer, (int)msg_size, public_key)) {
 		free(buffer);
-		DEBUG_PRINT("signature verify failed\n");
+		DEBUG_PRINT("message rejected (bad signature, replayed, reordered or reflected)\n");
 		loop_remove_io(loop, socket);
 		closeSocket(socket);
 		return -1;
@@ -1703,7 +1848,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 		return -1;
 	}
 	memset(pt, 0, msg_size + 1);
-	int size = decryptVerify(buffer, pt, len_received, local_private_key, host->public_key, public_key, 0);
+	int size = decryptMessage(ses, buffer, pt, len_received);
 	if (size <= 0) {
 		free(pt);
 		free(buffer);
@@ -1800,7 +1945,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 								time_t mtime = parseMtime(line);
 								unsigned int mode_u = 0;
 								sscanf(mode_str, "%o", &mode_u);
-								mode_t mode = (mode_t)mode_u;
+								mode_t mode = peerMode(mode_u);
 
 								char request_data[MAX_PATH + 5];
 								if (!makeSafePath(path, full_path, sizeof(full_path))) {
@@ -1825,7 +1970,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 
 
 								if (lstat_error) {
-									if (((mode & S_IFMT) != S_IFDIR) || (mkdirAuto(full_path, mode & ~S_IFMT, inotify_fd, hash_table)))
+									if (((mode & S_IFMT) != S_IFDIR) || (mkdirAuto(full_path, mode & PEER_PERM_MASK, inotify_fd, hash_table)))
 										sync = 1;
 								} else {
 									if (buf.st_mtime < mtime) {
@@ -1862,7 +2007,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 											if (is_desc) {
 												// chmod() follows symlinks: never apply it to a symlink
 												if (!IS_LNK(buf.st_mode))
-													chmod(full_path, mode & ~S_IFMT);
+													chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS));
 												if (buf.st_mtime != mtime) {
 													struct timeval times[2];
 													times[0].tv_sec = mtime;
@@ -1874,15 +2019,15 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 													if (!lutimes(full_path, times))
 														add_skip_event(full_path);
 												}
-												if ((mode != buf.st_mode) && (!IS_LNK(buf.st_mode))) {
+												if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (!IS_LNK(buf.st_mode))) {
 													DEBUG_PRINT("change mode %s %o => %o\n", full_path, buf.st_mode, mode);
-													if (!chmod(full_path, mode & ~S_IFMT))
+													if (!chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS)))
 														add_skip_event(full_path);
 												}
 												sync = 0;
 											} else
 											if ((buf.st_mtime == mtime) && (sync)) {
-												if ((mode != buf.st_mode) && (buf.st_size == file_size) && (!IS_LNK(buf.st_mode)) && (!chmod(full_path, mode & ~S_IFMT))) {
+												if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (buf.st_size == file_size) && (!IS_LNK(buf.st_mode)) && (!chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS)))) {
 													add_skip_event(full_path);
 													sync = 0;
 												}
@@ -1929,11 +2074,29 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 	return 0;
 }
 
-void *validHost(struct doops_loop *loop, struct sockaddr_in *client_addr, int sock, unsigned char local_public_key[32]) {
+// Queue our signed HELLO on a fresh connection (role 0 = we connected, 1 = we accepted).
+static int sendHello(struct doops_loop *loop, struct remote_client *host, int socket, int role, unsigned char private_key[64]) {
+	struct session *ses = (socket == host->sock) ? &host->ses : &host->ses_a;
+	unsigned char frame[sizeof(unsigned int) + HELLO_SIZE];
+	unsigned int size = htonl(HELLO_SIZE);
+
+	memcpy(frame, &size, sizeof(size));
+	if (sessionStart(ses, role, frame + sizeof(size), private_key))
+		return -1;
+	return (addToBuffer(loop, host, socket, frame, sizeof(frame)) < 0) ? -1 : 0;
+}
+
+void *validHost(struct doops_loop *loop, struct sockaddr_in *client_addr, int sock, unsigned char private_key[64]) {
 	int i;
 	for (i = 0; i < clients; i ++) {
 		if (hosts[i].servaddr.sin_addr.s_addr == client_addr->sin_addr.s_addr) {
 			if (hosts[i].sock_accept) {
+				// The address is all that the new connection has proven so far: it must not push out a connection
+				// that is authenticated and alive. (A dead one goes quiet and is replaced after REPLACE_IDLE seconds.)
+				if ((hosts[i].rx_a.authed) && (time(NULL) - hosts[i].rx_a.last_rx < REPLACE_IDLE)) {
+					DEBUG_PRINT("connection from %s refused: an authenticated connection is active\n", hosts[i].hostname);
+					return NULL;
+				}
 				loop_remove_io(loop, hosts[i].sock_accept);
 				closeSocket(hosts[i].sock_accept);
 				free(hosts[i].write_buffer_a);
@@ -1942,12 +2105,13 @@ void *validHost(struct doops_loop *loop, struct sockaddr_in *client_addr, int so
 				hosts[i].have_key_a = 0;
 			}
 			hosts[i].sock_accept = sock;
-		
-			unsigned int size = htonl(32);
-
-			addToBuffer(loop, &hosts[i], sock, (unsigned char *)&size, sizeof(int));
-			addToBuffer(loop, &hosts[i], sock, local_public_key, 32);
-
+			if (sendHello(loop, &hosts[i], sock, 1, private_key)) {
+				free(hosts[i].write_buffer_a);
+				hosts[i].write_buffer_a = NULL;
+				hosts[i].write_buffer_len_a = 0;
+				hosts[i].sock_accept = 0;
+				return NULL;
+			}
 
 			hosts[i].timestamp = time(NULL);
 
@@ -1958,7 +2122,7 @@ void *validHost(struct doops_loop *loop, struct sockaddr_in *client_addr, int so
 	return NULL;
 }
 
-int client_connect(struct doops_loop *loop, struct remote_client *host, unsigned char local_public_key[32]) {
+int client_connect(struct doops_loop *loop, struct remote_client *host, unsigned char private_key[64]) {
 	if (!host)
 		return -1;
 
@@ -2009,9 +2173,11 @@ int client_connect(struct doops_loop *loop, struct remote_client *host, unsigned
 		}
 	}
 
-	unsigned int size = htonl(32);
-	addToBuffer(loop, host, host->sock, (unsigned char *)&size, sizeof(int));
-	addToBuffer(loop, host, host->sock, local_public_key, 32);
+	if (sendHello(loop, host, host->sock, 0, private_key)) {
+		closeSocket(host->sock);
+		host->sock = 0;
+		return -1;
+	}
 
 #ifndef _WIN32
 	DEBUG_INFO("connect request to %s:%i\n", host->hostname, host->port);
@@ -2229,7 +2395,7 @@ int main(int argc, char **argv) {
 			int i;
 			for (i = 0; i < clients; i ++) {
 				if ((!hosts[i].sock) || (time(NULL) - hosts[i].timestamp >= 480) || ((hosts[i].connect_request) && (time(NULL) - hosts[i].connect_request >= 48))) {
-					client_connect(loop, &hosts[i], local_public_key);
+					client_connect(loop, &hosts[i], private_key);
 				} else {
 					if ((hosts[i].sock) && (!hosts[i].connect_request))
 						sendData(loop, &hosts[i], hosts[i].sock, (const unsigned char *)"PING", 4, public_key, private_key, local_public_key, local_private_key, hosts[i].public_key, hash_table);
@@ -2361,7 +2527,7 @@ int main(int argc, char **argv) {
 			if (sock < 0) {
 				perror("accept");
 			} else {
-				void *host_data = validHost(loop, &client_addr, sock, local_public_key);
+				void *host_data = validHost(loop, &client_addr, sock, private_key);
 				if (host_data) {
 					DEBUG_INFO("accepted connection request\n");
 #ifndef _WIN32
@@ -2375,7 +2541,7 @@ int main(int argc, char **argv) {
 					setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
 					loop_add_io_data(loop, sock, DOOPS_READWRITE, host_data);
 				} else {
-					DEBUG_PRINT("connection request from invalid address\n");
+					DEBUG_PRINT("connection request rejected (unknown address, or an authenticated connection is already active)\n");
 #ifndef _WIN32
 					close(sock);
 #else					
