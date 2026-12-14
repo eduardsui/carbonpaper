@@ -72,6 +72,12 @@
 #define INOTIFY_CACHE		1024
 
 #define MAX_MESSAGE		0x48000000
+#ifndef O_NOFOLLOW
+	#define O_NOFOLLOW		0
+#endif
+#ifndef O_NONBLOCK
+	#define O_NONBLOCK		0
+#endif
 // Until a connection has delivered one correctly signed message, its peer is unauthenticated (only the source IP
 // was checked): such a connection may not even announce a message larger than this.
 #define PREAUTH_MAX_MESSAGE	0x100000
@@ -103,7 +109,7 @@
 #define DEBUG_INFO(...)		fprintf(stderr, __VA_ARGS__)
 
 KHASH_MAP_INIT_INT(fd_to_name, char *)
-KHASH_MAP_INIT_INT64(inotify_ignore, unsigned int)
+KHASH_MAP_INIT_INT64(inotify_ignore, uint64_t)
 // reverse index: directory path -> watch descriptor (keys are owned strdup'ed strings)
 KHASH_MAP_INIT_STR(path_to_wd, int)
 
@@ -172,9 +178,44 @@ static struct remote_client *hosts = NULL;
 static int clients = 0;
 static char *root_path = NULL;
 static int root_path_len = 0;
+
+// Deepest directory level that is synced / watched / walked (counted from the sync root). Real trees are far
+// shallower. Without a bound, ONE message from a peer ("a/a/a/.../a/f", ~2000 levels fit in a path) makes the daemon
+// rescan the whole subtree for every directory it creates (quadratic work: minutes of 100% CPU) and recurse deep
+// enough to overflow the stack in the tree walkers. Peers' paths beyond it are refused (makeSafePath); local
+// directories beyond it are ignored.
+#ifndef MAX_SYNC_DEPTH
+	#define MAX_SYNC_DEPTH	128
+#endif
+
+// number of path components below the sync root (the root itself = 0)
+static int pathDepth(const char *abs_path) {
+	size_t len = strlen(abs_path);
+	if (len <= (size_t)root_path_len)
+		return 0;
+	int depth = 0;
+	for (const char *p = abs_path + root_path_len; *p; p ++)
+		if ((*p == '/') || (*p == '\\'))
+			depth ++;
+	return depth;
+}
 static int enable_file_delete = 0;
 static khash_t(inotify_ignore) *ignore_io = NULL;
 static khash_t(path_to_wd) *path_map = NULL;
+
+// The skip table remembers, per inode, the ctime that a file had right after WE changed it (wrote it, set its
+// times, chmod-ed it). An IN_ATTRIB event is ours (-> skip) only if the ctime is still exactly that one.
+// ctime and not mtime: a chmod / chown does not touch the mtime, so an mtime comparison cannot tell a later
+// external chmod from our own change. 64-bit nanoseconds (the old table kept an unsigned 32-bit mtime).
+static uint64_t ctimeNs(const struct stat *st) {
+#if defined(_WIN32)
+	return (uint64_t)st->st_ctime * 1000000000ULL;
+#elif defined(__APPLE__)
+	return (uint64_t)st->st_ctimespec.tv_sec * 1000000000ULL + (uint64_t)st->st_ctimespec.tv_nsec;
+#else
+	return (uint64_t)st->st_ctim.tv_sec * 1000000000ULL + (uint64_t)st->st_ctim.tv_nsec;
+#endif
+}
 
 void add_skip_event(const char *full_path) {
 	struct stat buf;
@@ -183,21 +224,20 @@ void add_skip_event(const char *full_path) {
 
 	int absent;
 	khint_t k = kh_put(inotify_ignore, ignore_io, buf.st_ino, &absent);
-	kh_value(ignore_io, k) = buf.st_mtime;
+	kh_value(ignore_io, k) = ctimeNs(&buf);
 }
 
+// 1 = nothing to do (the file is gone, or this is the echo of our own change), 0 = a change from outside.
+// A file we have no record of has not been changed by us: its events are processed.
 int skip_event(const char *full_path) {
 	struct stat buf;
 	if (lstat(full_path, &buf))
 		return 1;
 
 	khint_t k = kh_get(inotify_ignore, ignore_io, buf.st_ino);
-	if ((k != kh_end(ignore_io)) && (kh_exist(ignore_io, k))) {
-		if (kh_value(ignore_io, k) == buf.st_mtime)
-			return 1;
-		return 0;
-	}
-	return 1;
+	if ((k != kh_end(ignore_io)) && (kh_exist(ignore_io, k)) && (kh_value(ignore_io, k) == ctimeNs(&buf)))
+		return 1;
+	return 0;
 }
 
 int remove_skip_event(const char *full_path) {
@@ -219,28 +259,41 @@ int remove_skip_event(const char *full_path) {
 // a stale mtime).
 static khint_t ignore_io_prune_at = IGNORE_IO_PRUNE_MIN;
 
-static void collectInodes(const char *path, khash_t(inotify_ignore) *live, int depth) {
+// Every inode that exists in the tree, at any depth (the depth is bounded by the path length: names that do not
+// fit MAX_PATH are skipped). The path buffer is on the heap so that a deep tree cannot exhaust the stack.
+// Returns -1 only if memory ran out: the set is then incomplete and must not be used for pruning.
+static int collectInodes(const char *path, khash_t(inotify_ignore) *live) {
+	if (pathDepth(path) >= MAX_SYNC_DEPTH)
+		return 0;
 	DIR *dir = opendir(path);
 	if (!dir)
-		return;
+		return 0;
 
+	char *child = (char *)malloc(MAX_PATH);
+	if (!child) {
+		closedir(dir);
+		return -1;
+	}
+
+	int err = 0;
 	struct dirent *file;
-	char child[MAX_PATH];
-	while ((file = readdir(dir))) {
+	while ((!err) && ((file = readdir(dir)))) {
 		if (file->d_name[0] == '.')
 			continue;
-		int n = snprintf(child, sizeof(child), "%s/%s", path, file->d_name);
-		if ((n < 0) || (n >= (int)sizeof(child)))
+		int n = snprintf(child, MAX_PATH, "%s/%s", path, file->d_name);
+		if ((n < 0) || (n >= MAX_PATH))
 			continue;
 		struct stat st;
 		if (lstat(child, &st))
 			continue;
 		int absent;
 		kh_put(inotify_ignore, live, st.st_ino, &absent);
-		if (((st.st_mode & S_IFMT) == S_IFDIR) && (depth < 64))
-			collectInodes(child, live, depth + 1);
+		if ((st.st_mode & S_IFMT) == S_IFDIR)
+			err = collectInodes(child, live);
 	}
+	free(child);
 	closedir(dir);
+	return err;
 }
 
 void pruneSkipEvents(void) {
@@ -250,7 +303,10 @@ void pruneSkipEvents(void) {
 	khash_t(inotify_ignore) *live = kh_init(inotify_ignore);
 	if (!live)
 		return;
-	collectInodes(root_path, live, 0);
+	if (collectInodes(root_path, live)) {
+		kh_destroy(inotify_ignore, live);
+		return;
+	}
 
 	khint_t before = kh_size(ignore_io);
 	khint_t k;
@@ -623,6 +679,15 @@ int sendData(struct doops_loop *loop, struct remote_client *host, int socket, co
 	return msg_size;
 }
 
+// Messages are newline separated text and the path is the last field: a name containing a line break would end
+// the record early and let the rest of the name be read as further records ("injected" events / list entries).
+static int syncNameOk(const char *rel) {
+	for (; *rel; rel ++)
+		if ((*rel == '\n') || (*rel == '\r'))
+			return 0;
+	return 1;
+}
+
 int notifyEvent(struct doops_loop *loop, char *path, const char *event_type, unsigned char public_key[32], unsigned char private_key[64], unsigned char local_public_key[32], unsigned char local_private_key[32], khash_t(fd_to_name) *hash_table) {
 	struct stat buf;
 	if (lstat(path, &buf)) {
@@ -634,6 +699,10 @@ int notifyEvent(struct doops_loop *loop, char *path, const char *event_type, uns
 		// the file is gone: advertise the time of the deletion so that the peer
 		// does not remove a file it has modified after this moment
 		buf.st_mtime = time(NULL);
+	}
+	if (!syncNameOk((char *)path + root_path_len + 1)) {
+		DEBUG_PRINT("not announced (line break in the name)\n");
+		return 0;
 	}
 	unsigned char buffer[MAX_PATH * 2];
 	int size = snprintf((char *)buffer, MAX_PATH * 2, "DESC\n%s:%lld.%lld:%o:%s\n", event_type, (long long)buf.st_mtime, (long long)buf.st_size, buf.st_mode, (char *)path + root_path_len + 1);
@@ -723,6 +792,10 @@ int watch(int inotify_fd, const char *path_buf, khash_t(fd_to_name) *hash_table,
 }
 #else
 int watch(int inotify_fd, const char *path_buf, khash_t(fd_to_name) *hash_table, int flags) {
+	if (pathDepth(path_buf) > MAX_SYNC_DEPTH) {
+		DEBUG_PRINT("directory too deep, not watched\n");
+		return -1;
+	}
 	int wd = inotify_add_watch(inotify_fd, path_buf, flags);
 	if (wd >= 0) {
 		tableSet(hash_table, wd, path_buf);
@@ -753,6 +826,17 @@ static time_t parseMtime(const char *s) {
 #define PEER_PERM_MASK	0777
 #define LOCAL_SPECIAL_BITS	07000
 
+// Permissions to apply when a peer changes the mode of a file we already have. Only the rwx bits come from the peer.
+// Special bits of a regular file are dropped: a peer must not be able to widen who can run, or write, a file that
+// a local admin made setuid / setgid (04755 + peer "0777" would otherwise give a world-writable setuid file).
+// Directories keep theirs: setgid (group inheritance) and sticky (protects shared directories) are harmless there.
+static mode_t chmodTarget(mode_t wire_mode, mode_t local_mode) {
+	mode_t perm = wire_mode & PEER_PERM_MASK;
+	if (S_ISDIR(local_mode))
+		perm |= local_mode & LOCAL_SPECIAL_BITS;
+	return perm;
+}
+
 static mode_t peerMode(unsigned int wire_mode) {
 	return (mode_t)((wire_mode & S_IFMT) | (wire_mode & PEER_PERM_MASK));
 }
@@ -766,6 +850,8 @@ static int removeTreeNoEvent(const char *path, time_t deleted_at) {
 	struct stat st;
 	if (lstat(path, &st))
 		return 0;
+	if (pathDepth(path) > MAX_SYNC_DEPTH)		// (a peer cannot create such a tree: this only guards the recursion)
+		return -1;
 
 	if ((st.st_mode & S_IFMT) != S_IFDIR) {
 		if ((deleted_at) && (st.st_mtime > deleted_at))
@@ -847,6 +933,8 @@ int renameFileOrDirectoryNoEvent(int inotify_fd, const char *from, const char *t
 // Only directories are watched (the directory watch already reports events for its children).
 // The advertised file set (LIST) is built by walking the tree, see list().
 int scan_directory(int inotify_fd, const char *path, khash_t(fd_to_name) *hash_table) {
+	if (pathDepth(path) >= MAX_SYNC_DEPTH)
+		return 0;
 	DIR *dir = opendir(path);
 	if (!dir) {
 		perror("opendir");
@@ -861,7 +949,13 @@ int scan_directory(int inotify_fd, const char *path, khash_t(fd_to_name) *hash_t
 		if ((!file->d_name) || (file->d_name[0] == '.'))
 			continue;
 
-		snprintf(path_buf, sizeof(path_buf), "%s/%s", path, file->d_name);
+		// a name that does not fit is cut short, and the cut-short path is an ancestor of this very directory:
+		// following it would recurse forever
+		int n = snprintf(path_buf, sizeof(path_buf), "%s/%s", path, file->d_name);
+		if ((n < 0) || (n >= (int)sizeof(path_buf))) {
+			DEBUG_PRINT("path too long, not scanned\n");
+			continue;
+		}
 		struct stat buf;
 		if (lstat(path_buf, &buf)) {
 			perror("lstat");
@@ -880,6 +974,8 @@ int scan_directory(int inotify_fd, const char *path, khash_t(fd_to_name) *hash_t
 // Announce the whole content of a directory (used when a populated directory
 // is created / moved into the sync root: the directory event alone would only create an empty dir on the peer).
 static void notifyTree(struct doops_loop *loop, const char *path, unsigned char public_key[32], unsigned char private_key[64], unsigned char local_public_key[32], unsigned char local_private_key[32], khash_t(fd_to_name) *hash_table) {
+	if (pathDepth(path) >= MAX_SYNC_DEPTH)
+		return;
 	DIR *dir = opendir(path);
 	if (!dir)
 		return;
@@ -1062,7 +1158,14 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 
 		k = kh_get(fd_to_name, hash_table, event->wd);
 		if ((event->len) && (k != kh_end(hash_table) && (event->name[0] != '.'))) {
-			snprintf(path_buf, sizeof(path_buf), "%s/%s", kh_value(hash_table, k), event->name);
+			// an event for a path that does not fit would be reported under a cut-short name, i.e. as a change to
+			// some ancestor directory (a deleted file deep down would be announced as a deleted directory)
+			int path_n = snprintf(path_buf, sizeof(path_buf), "%s/%s", kh_value(hash_table, k), event->name);
+			if ((path_n < 0) || (path_n >= (int)sizeof(path_buf))) {
+				DEBUG_PRINT("path too long, event ignored\n");
+				i += EVENT_SIZE + event->len;
+				continue;
+			}
 			if (((!lstat(path_buf, &buf)) || (event->mask & IN_DELETE) || (event->mask & IN_MOVED_TO) || (event->mask & IN_MOVED_FROM))) {
 				// filename/dirname event->name
 
@@ -1198,6 +1301,10 @@ struct list_buf {
 };
 
 static int list_append(struct list_buf *b, const struct stat *st, const char *rel) {
+	if (!syncNameOk(rel)) {
+		DEBUG_PRINT("not synced (line break in the name)\n");
+		return 0;
+	}
 	if (b->len > MAX_MESSAGE - 0x100000) {
 		DEBUG_PRINT("file list too big, truncated\n");
 		return -1;
@@ -1218,6 +1325,8 @@ static int list_append(struct list_buf *b, const struct stat *st, const char *re
 }
 
 static int list_walk(struct list_buf *b, const char *path) {
+	if (pathDepth(path) >= MAX_SYNC_DEPTH)
+		return 0;
 	DIR *dir = opendir(path);
 	if (!dir)
 		return 0;
@@ -1361,9 +1470,13 @@ static int makeSafePath(const char *rel, char *out, size_t outsz) {
 		return 0;
 #endif
 
+	if (!syncNameOk(rel))
+		return 0;
+
 	const char *p = rel;
+	int components = 0;
 	while (*p) {
-		if (*p == '.')
+		if ((*p == '.') || (++ components > MAX_SYNC_DEPTH))
 			return 0;
 		while ((*p) && (*p != '/') && (*p != '\\'))
 			p ++;
@@ -1585,11 +1698,21 @@ unsigned char *readFileAuto(char *path, int *size, const char *method) {
 	}
 #endif
 
-	int fd = open(path, O_RDONLY, 0644);
+	// The lstat() above and this open() are two steps: in between, a local user can swap the file for a symlink
+	// (to /etc/shadow, say) or for a FIFO. O_NOFOLLOW refuses a symlink, O_NONBLOCK keeps open() from hanging on a
+	// FIFO, and the fstat() below checks and describes the file that was really opened.
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0644);
 	if (fd < 0) {
 		perror("open");
 		return NULL;
 	}
+	struct stat fst;
+	if ((fstat(fd, &fst)) || ((fst.st_mode & S_IFMT) != S_IFREG)) {
+		DEBUG_PRINT("not a regular file (changed while being read): %s\n", path);
+		close(fd);
+		return NULL;
+	}
+	buf = fst;
 #ifndef _WIN32
 	flock(fd, LOCK_SH);
 #endif
@@ -1669,7 +1792,9 @@ int genLocalKey(unsigned char private_key[32], unsigned char public_key[32]) {
 int loadFile(const char *path, const char *filename, unsigned char *buf, int max_size) {
 	char full_path[MAX_PATH];
 
-	snprintf(full_path, sizeof(full_path), "%s/%s", path, filename);
+	int n = snprintf(full_path, sizeof(full_path), "%s/%s", path, filename);
+	if ((n < 0) || (n >= (int)sizeof(full_path)))
+		return -1;
 
 	return readFile(buf, max_size, full_path);
 }
@@ -1848,7 +1973,7 @@ static void handleMessage(struct doops_loop *loop, struct remote_client *host, i
 									if (is_desc) {
 										// chmod() follows symlinks: never apply it to a symlink
 										if (!IS_LNK(buf.st_mode))
-											chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS));
+											chmod(full_path, chmodTarget(mode, buf.st_mode));
 										if (buf.st_mtime != mtime) {
 											struct timeval times[2];
 											times[0].tv_sec = mtime;
@@ -1862,13 +1987,13 @@ static void handleMessage(struct doops_loop *loop, struct remote_client *host, i
 										}
 										if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (!IS_LNK(buf.st_mode))) {
 											DEBUG_PRINT("change mode %s %o => %o\n", full_path, buf.st_mode, mode);
-											if (!chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS)))
+											if (!chmod(full_path, chmodTarget(mode, buf.st_mode)))
 												add_skip_event(full_path);
 										}
 										sync = 0;
 									} else
 									if ((buf.st_mtime == mtime) && (sync)) {
-										if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (buf.st_size == file_size) && (!IS_LNK(buf.st_mode)) && (!chmod(full_path, (mode & PEER_PERM_MASK) | (buf.st_mode & LOCAL_SPECIAL_BITS)))) {
+										if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (buf.st_size == file_size) && (!IS_LNK(buf.st_mode)) && (!chmod(full_path, chmodTarget(mode, buf.st_mode)))) {
 											add_skip_event(full_path);
 											sync = 0;
 										}
@@ -2197,6 +2322,15 @@ int client_connect(struct doops_loop *loop, struct remote_client *host, unsigned
 	return 0;
 }
 
+#ifndef _WIN32
+// SIGINT / SIGTERM stop the event loop; main() then releases connections, buffers and key material in order.
+static struct doops_loop *terminate_loop;
+static void onTerminate(int sig) {
+	(void)sig;
+	loop_quit(terminate_loop);
+}
+#endif
+
 int main(int argc, char **argv) {
 	static khash_t(fd_to_name) *hash_table;
 	khint_t k;
@@ -2380,6 +2514,17 @@ int main(int argc, char **argv) {
 #endif
 
 	loop_init(&loop);
+#ifndef _WIN32
+	terminate_loop = &loop;
+	{
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = onTerminate;
+		sigemptyset(&sa.sa_mask);		// no SA_RESTART: the wait for events must return
+		sigaction(SIGINT, &sa, NULL);
+		sigaction(SIGTERM, &sa, NULL);
+	}
+#endif
 
 #ifndef NO_INOTIFY
 	loop_add_io(&loop, fd, DOOPS_READ);
@@ -2583,7 +2728,22 @@ int main(int argc, char **argv) {
 			free((char*)kh_key(path_map, k));
 	}
 
+	// connections, their buffers and sessions, then the listening socket and the key material
+	for (i = 0; i < clients; i ++) {
+		closeSocket(hosts[i].sock);
+		closeSocket(hosts[i].sock_accept);
+	}
+
 	free(hosts);
+	hosts = NULL;
+	clients = 0;
+#ifdef _WIN32
+	closesocket(server_socket);
+#else
+	close(server_socket);
+#endif
+	crypto_wipe(private_key, sizeof(private_key));
+	crypto_wipe(local_private_key, sizeof(local_private_key));
 
 	kh_destroy(inotify_ignore, ignore_io);
 	kh_destroy(path_to_wd, path_map);
