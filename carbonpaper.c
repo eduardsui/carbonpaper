@@ -110,6 +110,11 @@
 
 KHASH_MAP_INIT_INT(fd_to_name, char *)
 KHASH_MAP_INIT_INT64(inotify_ignore, uint64_t)
+struct own_change {
+	time_t when;
+	int origin;		// index in hosts[] of the peer that asked for the change, -1 = unknown
+};
+KHASH_MAP_INIT_STR(own_changes, struct own_change)
 // reverse index: directory path -> watch descriptor (keys are owned strdup'ed strings)
 KHASH_MAP_INIT_STR(path_to_wd, int)
 
@@ -200,6 +205,12 @@ static int pathDepth(const char *abs_path) {
 	return depth;
 }
 static int enable_file_delete = 0;
+
+// What a node does with a change it has just applied for a peer (see the own-change table below):
+// by default it passes the change on to all its OTHER peers - that is how a change travels through a node to peers
+// the origin is not connected to (chain, star, partial mesh). --no-relay turns that off completely: only for a full
+// mesh, where every peer hears from the origin directly and the forwarded copy is pure noise.
+static int no_relay = 0;
 static khash_t(inotify_ignore) *ignore_io = NULL;
 static khash_t(path_to_wd) *path_map = NULL;
 
@@ -238,6 +249,92 @@ int skip_event(const char *full_path) {
 	if ((k != kh_end(ignore_io)) && (kh_exist(ignore_io, k)) && (kh_value(ignore_io, k) == ctimeNs(&buf)))
 		return 1;
 	return 0;
+}
+
+// Changes WE make because a peer told us to. The kernel reports them back as ordinary events and, without this table,
+// they would be announced to the network like local changes. What happens to them instead:
+//   default      announced to every peer EXCEPT the one that sent the change (so a change still travels through
+//                this node to peers the origin is not connected to, but is not bounced back to where it came from)
+//   --no-relay   not announced at all
+// kinds:  'M' file moved into place   'D' delete   'C' directory created   'A' attributes (mode / mtime)
+//         'R' an existing entry removed to make room for a replacement (its event is just an artifact)
+// The table is keyed by kind + path (a deleted file leaves no inode to recognise it by) and each entry is consumed
+// by the single event it was made for, so a LOCAL change of the same path a moment later is still announced.
+// Entries older than OWN_CHANGE_TTL seconds are ignored and dropped; a full table just stops recording.
+#ifndef OWN_CHANGE_TTL
+	#define OWN_CHANGE_TTL	10
+#endif
+#define OWN_CHANGE_MAX		100000
+static khash_t(own_changes) *own_changes_table = NULL;
+
+// which peer the change being applied right now came from (set around handleMessage), -1 outside of it
+static int current_origin = -1;
+// notifyEvent() does not send to this peer (-1 = everybody)
+static int notify_skip_host = -1;
+
+static void ownKey(char *out, size_t size, char kind, const char *path) {
+	snprintf(out, size, "%c%s", kind, path);
+}
+
+void markOwnChange(char kind, const char *full_path) {
+	char key_buf[MAX_PATH + 2];
+	ownKey(key_buf, sizeof(key_buf), kind, full_path);
+	if (!own_changes_table) {
+		own_changes_table = kh_init(own_changes);
+		if (!own_changes_table)
+			return;
+	}
+	khint_t k = kh_get(own_changes, own_changes_table, key_buf);
+	if (k != kh_end(own_changes_table)) {
+		kh_value(own_changes_table, k).when = time(NULL);
+		kh_value(own_changes_table, k).origin = current_origin;
+		return;
+	}
+	if (kh_size(own_changes_table) >= OWN_CHANGE_MAX)
+		return;
+	char *key = strdup(key_buf);
+	if (!key)
+		return;
+	int absent;
+	k = kh_put(own_changes, own_changes_table, key, &absent);
+	if (!absent) {
+		free(key);
+		return;
+	}
+	kh_value(own_changes_table, k).when = time(NULL);
+	kh_value(own_changes_table, k).origin = current_origin;
+}
+
+// 1 = this event is the echo of a change we made ourselves (the record is used up); *origin = who asked for it
+int takeOwnChange(char kind, const char *full_path, int *origin) {
+	if (origin)
+		*origin = -1;
+	if (!own_changes_table)
+		return 0;
+	char key_buf[MAX_PATH + 2];
+	ownKey(key_buf, sizeof(key_buf), kind, full_path);
+	khint_t k = kh_get(own_changes, own_changes_table, key_buf);
+	if (k == kh_end(own_changes_table))
+		return 0;
+	int fresh = (time(NULL) - kh_value(own_changes_table, k).when <= OWN_CHANGE_TTL);
+	if ((fresh) && (origin))
+		*origin = kh_value(own_changes_table, k).origin;
+	free((char *)kh_key(own_changes_table, k));
+	kh_del(own_changes, own_changes_table, k);
+	return fresh;
+}
+
+void pruneOwnChanges(void) {
+	if (!own_changes_table)
+		return;
+	time_t now = time(NULL);
+	khint_t k;
+	for (k = kh_begin(own_changes_table); k != kh_end(own_changes_table); ++ k) {
+		if ((kh_exist(own_changes_table, k)) && (now - kh_value(own_changes_table, k).when > OWN_CHANGE_TTL)) {
+			free((char *)kh_key(own_changes_table, k));
+			kh_del(own_changes, own_changes_table, k);
+		}
+	}
 }
 
 int remove_skip_event(const char *full_path) {
@@ -710,6 +807,8 @@ int notifyEvent(struct doops_loop *loop, char *path, const char *event_type, uns
 		return -1;	
 	int i = 0;
 	for (i = 0; i < clients; i ++) {
+		if (i == notify_skip_host)		// the peer this change came from already has it
+			continue;
 		// only use a connection once its key has arrived, otherwise the event is silently dropped
 		if ((hosts[i].sock > 0) && (!hosts[i].connect_request) && (hosts[i].have_key))
 			sendData(loop, &hosts[i], hosts[i].sock, buffer, size, public_key, private_key, local_public_key, local_private_key, hosts[i].public_key, hash_table);
@@ -856,7 +955,10 @@ static int removeTreeNoEvent(const char *path, time_t deleted_at) {
 	if ((st.st_mode & S_IFMT) != S_IFDIR) {
 		if ((deleted_at) && (st.st_mtime > deleted_at))
 			return -1;
-		return unlink(path);
+		int r = unlink(path);
+		if (!r)
+			markOwnChange('D', path);
+		return r;
 	}
 
 	DIR *dir = opendir(path);
@@ -873,7 +975,10 @@ static int removeTreeNoEvent(const char *path, time_t deleted_at) {
 		}
 		closedir(dir);
 	}
-	return rmdir(path);
+	int r = rmdir(path);
+	if (!r)
+		markOwnChange('D', path);
+	return r;
 }
 
 int mkFullDir(int inotify_fd, const char *filename_with_path, khash_t(fd_to_name) *hash_table) {
@@ -902,6 +1007,7 @@ int mkFullDir(int inotify_fd, const char *filename_with_path, khash_t(fd_to_name
 		last_err = mkdir(full_path, S_IRWXU);
 #endif
 		if (!last_err) {
+			markOwnChange('C', full_path);
 			struct utimbuf times;
 			times.actime = 0;
 			times.modtime = 0;
@@ -918,9 +1024,14 @@ int mkFullDir(int inotify_fd, const char *filename_with_path, khash_t(fd_to_name
 }
 
 int renameFileOrDirectoryNoEvent(int inotify_fd, const char *from, const char *to, khash_t(fd_to_name) *hash_table) {
-	if (rmdir(to))
-		unlink(to);
+	// rename() replaces an existing file or symlink atomically: nobody ever sees the name missing, and the kernel
+	// reports no delete. Only something that cannot be replaced (a directory in the way) is removed first.
 	int err = rename(from, to);
+	if (err) {
+		if ((!rmdir(to)) || (!unlink(to)))
+			markOwnChange('R', to);	// its removal will be reported: an artifact of the replacement, not news
+		err = rename(from, to);
+	}
 	if (err) {
 		mkFullDir(inotify_fd, to, hash_table);
 		err = rename(from, to);
@@ -1177,9 +1288,17 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 						watch(inotify_fd, path_buf, hash_table, INOTIFY_FLAGS);
 						DEBUG_PRINT("created [%s]\n", path_buf);
 						scan_directory(inotify_fd, path_buf, hash_table);
-						notifyEvent(loop, path_buf, "created", public_key, private_key, local_public_key, local_private_key, hash_table);
-						// the directory may already have content (mkdir -p + copy, etc)
-						notifyTree(loop, path_buf, public_key, private_key, local_public_key, local_private_key, hash_table);
+						// A directory a peer asked us to create is watched like any other, but it is not our news: it goes
+						// to the other peers only (none with --no-relay).
+						int origin = -1;
+						int own = takeOwnChange('C', path_buf, &origin);
+						if ((!own) || (!no_relay)) {
+							notify_skip_host = own ? origin : -1;
+							notifyEvent(loop, path_buf, "created", public_key, private_key, local_public_key, local_private_key, hash_table);
+							// the directory may already have content (mkdir -p + copy, etc)
+							notifyTree(loop, path_buf, public_key, private_key, local_public_key, local_private_key, hash_table);
+							notify_skip_host = -1;
+						}
 					} else {
 						if (buf.st_size > MAX_FILESIZE) {
 							DEBUG_PRINT("file too big [%s]\n", path_buf);
@@ -1197,8 +1316,23 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 					// otherwise they keep it and hand it back to us at the next sync. The cache cancels the delete
 					// if the same path shows up again in this batch (e.g. "mv f f~; write f").
 					DEBUG_PRINT("%s [%s]\n", (event->mask & IN_DELETE) ? "deleted" : "moved from (old name)", path_buf);
-					remove_skip_event(path_buf);
-					if (enable_file_delete) {
+					// (No remove_skip_event(path_buf) here: the entry is keyed by inode and the old inode is gone, so the
+					// lookup by path can only ever find the NEW file when the path was re-created. That is exactly what an
+					// overwrite from a peer does - unlink, then rename into place - and it would erase the record that
+					// tells the following IN_MOVED_TO that this file is ours. Stale entries are pruned by pruneSkipEvents().)
+					int origin = -1;
+					// the removal of an entry that was in the way of a replacement is an artifact, not a delete
+					int replaced = (event->mask & IN_DELETE) && (takeOwnChange('R', path_buf, &origin));
+					// a delete a peer asked us to do: passed on to the other peers (none with --no-relay)
+					int own_delete = (!replaced) && (event->mask & IN_DELETE) && (takeOwnChange('D', path_buf, &origin));
+					if (own_delete) {
+						if ((enable_file_delete) && (!no_relay)) {
+							notify_skip_host = origin;
+							notifyEvent(loop, path_buf, "deleted", public_key, private_key, local_public_key, local_private_key, hash_table);
+							notify_skip_host = -1;
+						}
+					} else
+					if ((enable_file_delete) && (!replaced)) {
 						char *copy = strdup(path_buf);
 						if ((copy) && (to_delete_files == to_delete_cap)) {
 							int new_cap = to_delete_cap ? to_delete_cap * 2 : 64;
@@ -1234,6 +1368,14 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 				if (event->mask & IN_ATTRIB) {
 					DEBUG_PRINT("attr [%s] changed\n", path_buf);
 					if (skip_event(path_buf)) {
+						// the echo of an attribute change we applied for a peer: pass it on to the others (not with
+						// --no-relay). Several events may report one change; the first one consumes the record.
+						int origin = -1;
+						if ((takeOwnChange('A', path_buf, &origin)) && (!no_relay) && (!(event->mask & IN_ISDIR))) {
+							notify_skip_host = origin;
+							notifyEvent(loop, path_buf, "attr", public_key, private_key, local_public_key, local_private_key, hash_table);
+							notify_skip_host = -1;
+						}
 						i += EVENT_SIZE + event->len;
 						continue;
 					}
@@ -1254,16 +1396,31 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 				} else
 				if (event->mask & IN_MOVED_TO) {
 					// remove_skip_event(path_buf);
-					DEBUG_PRINT("moved to [%s]\n", path_buf);
+					int ours = 0;
+					int origin = -1;
 					if (event->mask & IN_ISDIR) {
 						// same inode => same wd: tableSet() just updates the path of the moved directory
 						watch(inotify_fd, path_buf, hash_table, INOTIFY_FLAGS);
 						scan_directory(inotify_fd, path_buf, hash_table);
 					} else {
+						// A file we RECEIVED from a peer is written as ".sync.*" and renamed into place: this very event.
+						// writeFileAuto() recorded the file's ctime right after that rename, so a ctime that still matches
+						// means nobody touched it since: it is the peer's file, not a local change, and announcing it
+						// would only echo the peer's own news back to everybody. A user's own "mv" into the tree changes
+						// the ctime and is still announced. (Checked before the table is refreshed below.)
+						ours = skip_event(path_buf);
+						if (!takeOwnChange('M', path_buf, &origin))
+							origin = -1;
 						add_skip_event(path_buf);
 					}
+					int relay_skip = (ours) && (no_relay);
+					DEBUG_PRINT("moved to [%s]%s\n", path_buf, relay_skip ? " (received from a peer, not announced)" : ((ours) && (origin >= 0)) ? " (received from a peer, passed on to the others)" : "");
 					// if (!addCache(to_sync, &to_sync_files, INOTIFY_CACHE, path_buf))
+					if (!relay_skip) {
+						notify_skip_host = (ours) ? origin : -1;
 						notifyEvent(loop, path_buf, "move", public_key, private_key, local_public_key, local_private_key, hash_table);
+						notify_skip_host = -1;
+					}
 					if (event->mask & IN_ISDIR) {
 						// a populated directory moved in: announce its content too
 						notifyTree(loop, path_buf, public_key, private_key, local_public_key, local_private_key, hash_table);
@@ -1448,8 +1605,10 @@ int mkdirAuto(char *full_path, mode_t mode, int inotify_fd, khash_t(fd_to_name) 
 #endif
 	}
 
-	if (!err)
+	if (!err) {
+		markOwnChange('C', full_path);	// a directory a peer asked for: its IN_CREATE is not news
 		watch(inotify_fd, full_path, hash_table, INOTIFY_FLAGS);
+	}
 	return err;
 }
 
@@ -1610,6 +1769,7 @@ int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_n
 		}
 
 		add_skip_event(full_path);
+		markOwnChange('M', full_path);
 		return 0;
 	} else
 #endif
@@ -1658,6 +1818,7 @@ int writeFileAuto(unsigned char *data, int size, int inotify_fd, khash_t(fd_to_n
 	}
 
 	add_skip_event(full_path);
+	markOwnChange('M', full_path);
 
 	return 0;
 }
@@ -1962,7 +2123,11 @@ static void handleMessage(struct doops_loop *loop, struct remote_client *host, i
 						if (event_type) {
 							if (strcmp(event_type, "deleted") == 0) {
 								// the event carries the time of the deletion: keep anything modified after it
-								if ((!lstat_error) && (mtime) && (buf.st_mtime > mtime))
+								// (a directory is not judged by its own mtime: that changes whenever an entry is added or removed -
+								// including the removal of its children a moment ago - and says nothing about newer content.
+								// removeTreeNoEvent() keeps every file modified after the delete, and rmdir() then fails, so a
+								// directory that still holds something newer is kept, an emptied one is removed.)
+								if ((!lstat_error) && (mtime) && ((buf.st_mode & S_IFMT) != S_IFDIR) && (buf.st_mtime > mtime))
 									DEBUG_PRINT("local %s is newer than the remote delete, keeping it\n", full_path);
 								else
 									removeTreeNoEvent(full_path, mtime);
@@ -1984,17 +2149,20 @@ static void handleMessage(struct doops_loop *loop, struct remote_client *host, i
 											DEBUG_PRINT("change mtime %s %lld => %lld\n", full_path, (long long)buf.st_mtime, (long long)mtime);
 											if (!lutimes(full_path, times))
 												add_skip_event(full_path);
+												markOwnChange('A', full_path);
 										}
 										if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (!IS_LNK(buf.st_mode))) {
 											DEBUG_PRINT("change mode %s %o => %o\n", full_path, buf.st_mode, mode);
 											if (!chmod(full_path, chmodTarget(mode, buf.st_mode)))
 												add_skip_event(full_path);
+												markOwnChange('A', full_path);
 										}
 										sync = 0;
 									} else
 									if ((buf.st_mtime == mtime) && (sync)) {
 										if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (buf.st_size == file_size) && (!IS_LNK(buf.st_mode)) && (!chmod(full_path, chmodTarget(mode, buf.st_mode)))) {
 											add_skip_event(full_path);
+											markOwnChange('A', full_path);
 											sync = 0;
 										}
 									}
@@ -2194,7 +2362,11 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 	} else {
 		pt[size] = 0;
 		if (size >= 4)
+	{
+			current_origin = (int)(host - hosts);
 			handleMessage(loop, host, socket, pt, size, public_key, private_key, local_public_key, local_private_key, inotify_fd, hash_table);
+			current_origin = -1;
+		}
 	}
 	
 	free(pt);
@@ -2422,11 +2594,15 @@ int main(int argc, char **argv) {
 		if (strcmp(argv[i], "--enable-delete") == 0) {
 			enable_file_delete = 1;
 			path_index = i + 1;
+		} else
+		if (strcmp(argv[i], "--no-relay") == 0) {
+			no_relay = 1;
+			path_index = i + 1;
 		}
 	}
 
 	if (path_index != argc - 1) {
-		fprintf(stderr, "Usage: %s [options] path_to_sync\n\nAvailable options:\n\t--genkey path\t\tgenerate new network key in path\n\t--keypath path\t\tuse network keys in given path (default is current path)\n\t--port    \t\tlisten on TCP port (default 4804)\n\t--host hostaddr[:port]\tconnect to client at hostaddr(ip)\n\t--enable-delete\t\tenable file delete propagation [disabled by default]\n\n", argv[0]);
+		fprintf(stderr, "Usage: %s [options] path_to_sync\n\nAvailable options:\n\t--genkey path\t\tgenerate new network key in path\n\t--keypath path\t\tuse network keys in given path (default is current path)\n\t--port    \t\tlisten on TCP port (default 4804)\n\t--host hostaddr[:port]\tconnect to client at hostaddr(ip)\n\t--enable-delete\t\tenable file delete propagation [disabled by default]\n\t--no-relay\t\tdo not forward changes received from a peer (only for a full mesh: every node is\n\t\t\t\tconnected to every other node) [disabled by default]\n\n", argv[0]);
 		exit(1);
 	}
 
@@ -2534,6 +2710,7 @@ int main(int argc, char **argv) {
 	// forget stale entries of the "files we wrote ourselves" table
 	loop_schedule(&loop, {
 		pruneSkipEvents();
+		pruneOwnChanges();
 	}, 30000);
 
 	// drop connections whose half-received message has made no progress for RX_STALL_TIMEOUT seconds
@@ -2733,7 +2910,6 @@ int main(int argc, char **argv) {
 		closeSocket(hosts[i].sock);
 		closeSocket(hosts[i].sock_accept);
 	}
-
 	free(hosts);
 	hosts = NULL;
 	clients = 0;
@@ -2745,6 +2921,14 @@ int main(int argc, char **argv) {
 	crypto_wipe(private_key, sizeof(private_key));
 	crypto_wipe(local_private_key, sizeof(local_private_key));
 
+	if (own_changes_table) {
+		khint_t k;
+		for (k = kh_begin(own_changes_table); k != kh_end(own_changes_table); ++ k)
+			if (kh_exist(own_changes_table, k))
+				free((char *)kh_key(own_changes_table, k));
+		kh_destroy(own_changes, own_changes_table);
+		own_changes_table = NULL;
+	}
 	kh_destroy(inotify_ignore, ignore_io);
 	kh_destroy(path_to_wd, path_map);
 	kh_destroy(fd_to_name, hash_table);
