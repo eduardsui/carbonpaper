@@ -110,9 +110,11 @@
 
 KHASH_MAP_INIT_INT(fd_to_name, char *)
 KHASH_MAP_INIT_INT64(inotify_ignore, uint64_t)
+#define OWN_CHANGE_QUEUE 4
 struct own_change {
-	time_t when;
-	int origin;		// index in hosts[] of the peer that asked for the change, -1 = unknown
+	time_t when;		// of the latest change
+	int count;		// changes of this kind on this path whose event has not been seen yet
+	int origins[OWN_CHANGE_QUEUE];	// who asked for each, oldest first (index in hosts[], -1 = unknown / beyond the queue)
 };
 KHASH_MAP_INIT_STR(own_changes, struct own_change)
 // reverse index: directory path -> watch descriptor (keys are owned strdup'ed strings)
@@ -286,8 +288,13 @@ void markOwnChange(char kind, const char *full_path) {
 	}
 	khint_t k = kh_get(own_changes, own_changes_table, key_buf);
 	if (k != kh_end(own_changes_table)) {
-		kh_value(own_changes_table, k).when = time(NULL);
-		kh_value(own_changes_table, k).origin = current_origin;
+		// the same path changed again before the first event was processed (a file written twice in a row):
+		// every change produces its own event, so every change needs its own record
+		struct own_change *oc = &kh_value(own_changes_table, k);
+		if (oc->count < OWN_CHANGE_QUEUE)
+			oc->origins[oc->count] = current_origin;
+		oc->count ++;
+		oc->when = time(NULL);
 		return;
 	}
 	if (kh_size(own_changes_table) >= OWN_CHANGE_MAX)
@@ -301,8 +308,13 @@ void markOwnChange(char kind, const char *full_path) {
 		free(key);
 		return;
 	}
-	kh_value(own_changes_table, k).when = time(NULL);
-	kh_value(own_changes_table, k).origin = current_origin;
+	struct own_change *oc = &kh_value(own_changes_table, k);
+	memset(oc, 0, sizeof(*oc));
+	for (int i = 0; i < OWN_CHANGE_QUEUE; i ++)
+		oc->origins[i] = -1;
+	oc->origins[0] = current_origin;
+	oc->count = 1;
+	oc->when = time(NULL);
 }
 
 // 1 = this event is the echo of a change we made ourselves (the record is used up); *origin = who asked for it
@@ -316,9 +328,18 @@ int takeOwnChange(char kind, const char *full_path, int *origin) {
 	khint_t k = kh_get(own_changes, own_changes_table, key_buf);
 	if (k == kh_end(own_changes_table))
 		return 0;
-	int fresh = (time(NULL) - kh_value(own_changes_table, k).when <= OWN_CHANGE_TTL);
+	struct own_change *oc = &kh_value(own_changes_table, k);
+	int fresh = (time(NULL) - oc->when <= OWN_CHANGE_TTL);
 	if ((fresh) && (origin))
-		*origin = kh_value(own_changes_table, k).origin;
+		*origin = oc->origins[0];
+	if ((fresh) && (oc->count > 1)) {
+		// one event accounted for, more to come: move up the queue
+		for (int i = 0; i < OWN_CHANGE_QUEUE - 1; i ++)
+			oc->origins[i] = oc->origins[i + 1];
+		oc->origins[OWN_CHANGE_QUEUE - 1] = -1;
+		oc->count --;
+		return 1;
+	}
 	free((char *)kh_key(own_changes_table, k));
 	kh_del(own_changes, own_changes_table, k);
 	return fresh;
@@ -1367,15 +1388,21 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 				} else
 				if (event->mask & IN_ATTRIB) {
 					DEBUG_PRINT("attr [%s] changed\n", path_buf);
-					if (skip_event(path_buf)) {
-						// the echo of an attribute change we applied for a peer: pass it on to the others (not with
-						// --no-relay). Several events may report one change; the first one consumes the record.
-						int origin = -1;
-						if ((takeOwnChange('A', path_buf, &origin)) && (!no_relay) && (!(event->mask & IN_ISDIR))) {
+					// the echo of an attribute change we applied for a peer: pass it on to the others (not with
+					// --no-relay). A record exists for it, which is what makes it ours.
+					int origin = -1;
+					if (takeOwnChange('A', path_buf, &origin)) {
+						if ((!no_relay) && (!(event->mask & IN_ISDIR))) {
 							notify_skip_host = origin;
 							notifyEvent(loop, path_buf, "attr", public_key, private_key, local_public_key, local_private_key, hash_table);
 							notify_skip_host = -1;
 						}
+						i += EVENT_SIZE + event->len;
+						continue;
+					}
+					// one change often reports itself twice (utime, then chmod): the second report matches the ctime
+					// that was recorded after our change and is skipped
+					if (skip_event(path_buf)) {
 						i += EVENT_SIZE + event->len;
 						continue;
 					}
@@ -1404,12 +1431,13 @@ int consume(struct doops_loop *loop, int inotify_fd, const char *events, int len
 						scan_directory(inotify_fd, path_buf, hash_table);
 					} else {
 						// A file we RECEIVED from a peer is written as ".sync.*" and renamed into place: this very event.
-						// writeFileAuto() recorded the file's ctime right after that rename, so a ctime that still matches
-						// means nobody touched it since: it is the peer's file, not a local change, and announcing it
-						// would only echo the peer's own news back to everybody. A user's own "mv" into the tree changes
-						// the ctime and is still announced. (Checked before the table is refreshed below.)
-						ours = skip_event(path_buf);
-						if (!takeOwnChange('M', path_buf, &origin))
+						// writeFileAuto() left a record for exactly this change (with the peer it came from), and each
+						// event uses up one record: so "a record exists" is what makes the event ours - it is the peer's
+						// file, not a local change. A user's own "mv" into the tree has no record and is announced to all.
+						// (Not judged by the file's ctime: the path may by now hold another object, e.g. when the same
+						// batch of events also replaced the file by a directory.)
+						ours = takeOwnChange('M', path_buf, &origin);
+						if (!ours)
 							origin = -1;
 						add_skip_event(path_buf);
 					}
@@ -2136,9 +2164,9 @@ static void handleMessage(struct doops_loop *loop, struct remote_client *host, i
 							if (strcmp(event_type, "attr") == 0) {
 								if (!lstat_error) {
 									if (is_desc) {
-										// chmod() follows symlinks: never apply it to a symlink
-										if (!IS_LNK(buf.st_mode))
-											chmod(full_path, chmodTarget(mode, buf.st_mode));
+										// (chmod() follows symlinks: never applied to a symlink. And only when the permissions really
+										// differ: a chmod that changes nothing still changes the ctime, which would show up as a
+										// "local" attribute change and be announced to every peer.)
 										if (buf.st_mtime != mtime) {
 											struct timeval times[2];
 											times[0].tv_sec = mtime;
@@ -2147,15 +2175,17 @@ static void handleMessage(struct doops_loop *loop, struct remote_client *host, i
 											times[1].tv_usec = 0;
 
 											DEBUG_PRINT("change mtime %s %lld => %lld\n", full_path, (long long)buf.st_mtime, (long long)mtime);
-											if (!lutimes(full_path, times))
+											if (!lutimes(full_path, times)) {
 												add_skip_event(full_path);
 												markOwnChange('A', full_path);
+											}
 										}
 										if (((mode & PEER_PERM_MASK) != (buf.st_mode & PEER_PERM_MASK)) && (!IS_LNK(buf.st_mode))) {
 											DEBUG_PRINT("change mode %s %o => %o\n", full_path, buf.st_mode, mode);
-											if (!chmod(full_path, chmodTarget(mode, buf.st_mode)))
+											if (!chmod(full_path, chmodTarget(mode, buf.st_mode))) {
 												add_skip_event(full_path);
 												markOwnChange('A', full_path);
+											}
 										}
 										sync = 0;
 									} else
