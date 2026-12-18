@@ -177,6 +177,9 @@ struct remote_client {
 	struct rx_state rx;		// state for sock
 	struct rx_state rx_a;		// state for sock_accept
 
+	unsigned char peer_key[32];	// --peer-keys: the public key this host must sign with
+	int has_peer_key;
+
 	struct session ses;		// crypto session of sock
 	struct session ses_a;		// crypto session of sock_accept
 };
@@ -590,6 +593,44 @@ static int randomBytes(unsigned char *out, size_t len) {
 #define HELLO_SIZE	133		// 4 + 1 + 32 + 32 + 64
 #define HELLO_MAGIC	"CPH2"
 
+// Key modes. Default: ONE shared key pair, copied to every node; anything signed with it is accepted from any host
+// (a node holding the key can act as any other node). --peer-keys: every node has its OWN key pair, and each
+// --host is pinned to the public key of that peer; a HELLO is accepted only if it names exactly that key and is
+// signed with it, and every later message is verified with it too. Nobody can speak for another node, and an
+// address alone gets an attacker nothing. The two modes cannot talk to each other (different HELLO).
+//   peer-keys HELLO:  "CPK2" | role | ephemeral key (32) | nonce (32) | signer's public key (32) | signature (64)
+#define HELLO_SIZE_PEER	165		// 4 + 1 + 32 + 32 + 32 + 64
+#define HELLO_MAGIC_PEER	"CPK2"
+#define HELLO_SIZE_MAX		HELLO_SIZE_PEER
+static int peer_keys = 0;
+static unsigned int helloSize(void) { return peer_keys ? HELLO_SIZE_PEER : HELLO_SIZE; }
+static void keyHex(const unsigned char *k, char out[65]) {
+	static const char digits[] = "0123456789abcdef";
+	int i;
+	for (i = 0; i < 32; i ++) {
+		out[i * 2] = digits[k[i] >> 4];
+		out[i * 2 + 1] = digits[k[i] & 15];
+	}
+	out[64] = 0;
+}
+// 64 hex characters -> 32 bytes (0 on success)
+static int parseKeyHex(const char *hex, unsigned char out[32]) {
+	int i;
+	if (strlen(hex) != 64)
+		return -1;
+	for (i = 0; i < 64; i ++) {
+		char c = hex[i];
+		int v = ((c >= '0') && (c <= '9')) ? c - '0' : ((c >= 'a') && (c <= 'f')) ? c - 'a' + 10 : ((c >= 'A') && (c <= 'F')) ? c - 'A' + 10 : -1;
+		if (v < 0)
+			return -1;
+		if (i & 1)
+			out[i / 2] |= (unsigned char)v;
+		else
+			out[i / 2] = (unsigned char)(v << 4);
+	}
+	return 0;
+}
+
 static void putLE64(unsigned char *out, uint64_t v) {
 	int i;
 	for (i = 0; i < 8; i ++)
@@ -604,15 +645,22 @@ static uint64_t getLE64(const unsigned char *in) {
 	return v;
 }
 
-static void helloDigest(unsigned char out[64], int role, const unsigned char pub[32], const unsigned char nonce[32]) {
+// signer = NULL: shared-key HELLO. Otherwise the signer's public key is part of what is signed (own label).
+static void helloDigest(unsigned char out[64], int role, const unsigned char pub[32], const unsigned char nonce[32], const unsigned char *signer) {
 	static const char label[] = "carbonpaper v2 hello";
+	static const char label_peer[] = "carbonpaper v2 hello (node key)";
 	unsigned char r = (unsigned char)role;
 	crypto_blake2b_ctx c;
 	crypto_blake2b_init(&c, 64);
-	crypto_blake2b_update(&c, (const uint8_t *)label, sizeof(label) - 1);
+	if (signer)
+		crypto_blake2b_update(&c, (const uint8_t *)label_peer, sizeof(label_peer) - 1);
+	else
+		crypto_blake2b_update(&c, (const uint8_t *)label, sizeof(label) - 1);
 	crypto_blake2b_update(&c, &r, 1);
 	crypto_blake2b_update(&c, pub, 32);
 	crypto_blake2b_update(&c, nonce, 32);
+	if (signer)
+		crypto_blake2b_update(&c, signer, 32);
 	crypto_blake2b_final(&c, out);
 }
 
@@ -632,7 +680,7 @@ static void messageDigest(unsigned char out[64], const unsigned char id[32], int
 }
 
 // Fresh ephemeral key + nonce for this connection, and the signed HELLO that announces them.
-static int sessionStart(struct session *ses, int role, unsigned char hello[HELLO_SIZE], const unsigned char private_key[64]) {
+static int sessionStart(struct session *ses, int role, unsigned char *hello, const unsigned char private_key[64]) {
 	crypto_wipe(ses, sizeof(*ses));
 	unsigned char seed[32];
 	if ((randomBytes(seed, 32)) || (randomBytes(ses->nonce, 32)))
@@ -644,20 +692,28 @@ static int sessionStart(struct session *ses, int role, unsigned char hello[HELLO
 	ses->active = 1;
 
 	unsigned char digest[64];
-	memcpy(hello, HELLO_MAGIC, 4);
+	memcpy(hello, peer_keys ? HELLO_MAGIC_PEER : HELLO_MAGIC, 4);
 	hello[4] = (unsigned char)role;
 	memcpy(hello + 5, ses->eph_pub, 32);
 	memcpy(hello + 37, ses->nonce, 32);
-	helloDigest(digest, role, ses->eph_pub, ses->nonce);
-	crypto_eddsa_sign(hello + 69, private_key, digest, 64);
+	if (peer_keys) {
+		memcpy(hello + 69, private_key + 32, 32);		// our own public key: who signs this
+		helloDigest(digest, role, ses->eph_pub, ses->nonce, hello + 69);
+		crypto_eddsa_sign(hello + 101, private_key, digest, 64);
+	} else {
+		helloDigest(digest, role, ses->eph_pub, ses->nonce, NULL);
+		crypto_eddsa_sign(hello + 69, private_key, digest, 64);
+	}
 	return 0;
 }
 
-// Verify the peer's HELLO and derive the session keys. Returns 0 when the session is established.
+// Verify the peer's HELLO and derive the session keys. Returns 0 when the session is established, -2 when (peer-keys
+// mode) the HELLO is for a different signer than the one this host is pinned to, -1 for anything else.
+// public_key: the shared key, or in peer-keys mode the key this peer must sign with.
 static int sessionAccept(struct session *ses, const unsigned char *hello, const unsigned char public_key[32]) {
 	if ((!ses->active) || (ses->established))
 		return -1;
-	if (memcmp(hello, HELLO_MAGIC, 4))
+	if (memcmp(hello, peer_keys ? HELLO_MAGIC_PEER : HELLO_MAGIC, 4))
 		return -1;
 
 	int peer_role = hello[4];
@@ -667,9 +723,17 @@ static int sessionAccept(struct session *ses, const unsigned char *hello, const 
 	const unsigned char *peer_pub = hello + 5;
 	const unsigned char *peer_nonce = hello + 37;
 	unsigned char digest[64];
-	helloDigest(digest, peer_role, peer_pub, peer_nonce);
-	if (crypto_eddsa_check(hello + 69, public_key, digest, 64))
-		return -1;
+	if (peer_keys) {
+		if (memcmp(hello + 69, public_key, 32))		// not the key this host is configured with
+			return -2;
+		helloDigest(digest, peer_role, peer_pub, peer_nonce, hello + 69);
+		if (crypto_eddsa_check(hello + 101, public_key, digest, 64))
+			return -1;
+	} else {
+		helloDigest(digest, peer_role, peer_pub, peer_nonce, NULL);
+		if (crypto_eddsa_check(hello + 69, public_key, digest, 64))
+			return -1;
+	}
 	if ((!memcmp(peer_pub, ses->eph_pub, 32)) || (!memcmp(peer_nonce, ses->nonce, 32)))
 		return -1;
 
@@ -1961,7 +2025,11 @@ int genKey(const char *path) {
 	if (writeFile(private_key, sizeof(private_key), full_path))
 		return -1;
 
+	char hex[65];
+	keyHex(public_key, hex);
 	fprintf(stderr, "generated key pair in [%s]\n", path);
+	fprintf(stderr, "public key: %s\n", hex);
+	fprintf(stderr, "(--peer-keys mode: give this public key to the other nodes, as --host address:port=%s)\n", hex);
 	return 0;
 }
 
@@ -2315,8 +2383,10 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 			// counter + 1 byte + signature, and a HELLO is never acceptable again
 			unsigned int max_size = rx->authed ? MAX_MESSAGE : PREAUTH_MAX_MESSAGE;
 			int established = (socket == host->sock) ? host->have_key : host->have_key_a;
-			if ((msg_size == 0) || (msg_size >= max_size) || ((!established) && (msg_size != HELLO_SIZE)) || ((established) && (msg_size < NONCE_SIZE + 64 + 1))) {
+			if ((msg_size == 0) || (msg_size >= max_size) || ((!established) && (msg_size != helloSize())) || ((established) && (msg_size < NONCE_SIZE + 64 + 1))) {
 				DEBUG_PRINT("message size %u rejected (%s)\n", msg_size, rx->authed ? "authenticated" : "not yet authenticated");
+				if ((!established) && (msg_size == (peer_keys ? HELLO_SIZE : HELLO_SIZE_PEER)))
+					DEBUG_PRINT("%s looks like a HELLO of the %s: both nodes must use the same key mode\n", host->hostname, peer_keys ? "shared-key mode (this node runs --peer-keys)" : "--peer-keys mode (this node uses the shared key)");
 				loop_remove_io(loop, socket);
 				closeSocket(socket);
 				return -1;
@@ -2344,9 +2414,18 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 	rx->hdr_len = 0;
 
 	struct session *ses = (socket == host->sock) ? &host->ses : &host->ses_a;
+	const unsigned char *verify_key = peer_keys ? host->peer_key : public_key;
 	if (!ses->established) {
-		int bad = (msg_size != HELLO_SIZE) || (sessionAccept(ses, buffer, public_key));
+		// the key this connection must be signed with: the shared key, or the one pinned for this host
+		int hr = (msg_size != helloSize()) ? -1 : sessionAccept(ses, buffer, verify_key);
+		if ((hr == -2) && (msg_size == HELLO_SIZE_PEER)) {
+			char got[65], want[65];
+			keyHex(buffer + 69, got);
+			keyHex(verify_key, want);
+			DEBUG_PRINT("%s presented key %.16s... but is configured with %.16s...: refused\n", host->hostname, got, want);
+		}
 		free(buffer);
+		int bad = (hr != 0);
 		if (bad) {
 			DEBUG_PRINT("handshake failed (bad or unsigned HELLO)\n");
 			loop_remove_io(loop, socket);
@@ -2362,7 +2441,7 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 	}
 
 	// authenticate BEFORE allocating the plaintext
-	if (verifyMessage(ses, buffer, (int)msg_size, public_key)) {
+	if (verifyMessage(ses, buffer, (int)msg_size, verify_key)) {
 		free(buffer);
 		DEBUG_PRINT("message rejected (bad signature, replayed, reordered or reflected)\n");
 		loop_remove_io(loop, socket);
@@ -2410,13 +2489,13 @@ int receiveData(struct doops_loop *loop, int socket, unsigned char public_key[32
 // Queue our signed HELLO on a fresh connection (role 0 = we connected, 1 = we accepted).
 static int sendHello(struct doops_loop *loop, struct remote_client *host, int socket, int role, unsigned char private_key[64]) {
 	struct session *ses = (socket == host->sock) ? &host->ses : &host->ses_a;
-	unsigned char frame[sizeof(unsigned int) + HELLO_SIZE];
-	unsigned int size = htonl(HELLO_SIZE);
+	unsigned char frame[sizeof(unsigned int) + HELLO_SIZE_MAX];
+	unsigned int size = htonl(helloSize());
 
 	memcpy(frame, &size, sizeof(size));
 	if (sessionStart(ses, role, frame + sizeof(size), private_key))
 		return -1;
-	return (addToBuffer(loop, host, socket, frame, sizeof(frame)) < 0) ? -1 : 0;
+	return (addToBuffer(loop, host, socket, frame, sizeof(size) + helloSize()) < 0) ? -1 : 0;
 }
 
 void *validHost(struct doops_loop *loop, struct sockaddr_in *client_addr, int sock, unsigned char private_key[64]) {
@@ -2556,6 +2635,7 @@ int main(int argc, char **argv) {
 	fprintf(stderr, "carbonpaper v0.1 - real-time bidirectional directory synchronization tool\n(c)2023 - 2026 by Eduard Suica (BSD-simplified license)\n\n");
 
 	int path_index = 1;
+	int show_pubkey = 0;
 	int i;
 	for (i = 1; i < argc; i ++) {
 		if (strcmp(argv[i], "--genkey") == 0) {
@@ -2604,6 +2684,17 @@ int main(int argc, char **argv) {
 				}
 				memset(&hosts[clients], 0, sizeof(struct remote_client));
 				snprintf(hosts[clients].hostname, 0x100, "%s", argv[i]);
+				// address[:port][=public key]  (the key pins the node's identity, see --peer-keys)
+				char *key_ref = strchr(hosts[clients].hostname, '=');
+				if (key_ref) {
+					key_ref[0] = 0;
+					key_ref ++;
+					if (parseKeyHex(key_ref, hosts[clients].peer_key)) {
+						fprintf(stderr, "--host %s: the key after '=' must be 64 hexadecimal characters\n", hosts[clients].hostname);
+						exit(1);
+					}
+					hosts[clients].has_peer_key = 1;
+				}
 				char *port_ref = strchr(hosts[clients].hostname, ':');
 				if (port_ref) {
 					port_ref[0] = 0;
@@ -2628,11 +2719,32 @@ int main(int argc, char **argv) {
 		if (strcmp(argv[i], "--no-relay") == 0) {
 			no_relay = 1;
 			path_index = i + 1;
+		} else
+		if (strcmp(argv[i], "--peer-keys") == 0) {
+			peer_keys = 1;
+			path_index = i + 1;
+		} else
+		if (strcmp(argv[i], "--show-pubkey") == 0) {
+			show_pubkey = 1;
+			path_index = i + 1;
 		}
 	}
 
+	if (show_pubkey) {
+		// print this node's public key (what the other nodes need for --peer-keys) and exit
+		unsigned char sk[64];
+		if (loadFile(key_path, ".carbonpaper.key", sk, sizeof(sk)) != sizeof(sk)) {
+			fprintf(stderr, "Error loading keys from [%s]\n\nTry using --genkey first.\n\n", key_path);
+			exit(1);
+		}
+		char hex[65];
+		keyHex(sk + 32, hex);
+		printf("%s\n", hex);
+		exit(0);
+	}
+
 	if (path_index != argc - 1) {
-		fprintf(stderr, "Usage: %s [options] path_to_sync\n\nAvailable options:\n\t--genkey path\t\tgenerate new network key in path\n\t--keypath path\t\tuse network keys in given path (default is current path)\n\t--port    \t\tlisten on TCP port (default 4804)\n\t--host hostaddr[:port]\tconnect to client at hostaddr(ip)\n\t--enable-delete\t\tenable file delete propagation [disabled by default]\n\t--no-relay\t\tdo not forward changes received from a peer (only for a full mesh: every node is\n\t\t\t\tconnected to every other node) [disabled by default]\n\n", argv[0]);
+		fprintf(stderr, "Usage: %s [options] path_to_sync\n\nAvailable options:\n\t--genkey path\t\tgenerate a new key pair in path (the shared network key, or with --peer-keys this node's own key)\n\t--keypath path\t\tuse the key in given path (default is current path)\n\t--show-pubkey\t\tprint the public key of the key in --keypath and exit\n\t--peer-keys\t\tone key pair per node instead of one shared key: every --host must be pinned to that node's\n\t\t\t\tpublic key, as --host address[:port]=<64 hex characters> [shared key by default]\n\t--port    \t\tlisten on TCP port (default 4804)\n\t--host hostaddr[:port]\tconnect to client at hostaddr(ip)\n\t--enable-delete\t\tenable file delete propagation [disabled by default]\n\t--no-relay\t\tdo not forward changes received from a peer (only for a full mesh: every node is\n\t\t\t\tconnected to every other node) [disabled by default]\n\n", argv[0]);
 		exit(1);
 	}
 
@@ -2642,6 +2754,38 @@ int main(int argc, char **argv) {
 	}
 
 	memcpy(public_key, private_key + sizeof(public_key), sizeof(public_key));
+
+	// the key mode must be consistent with how the hosts were given
+	{
+		int h;
+		for (h = 0; h < clients; h ++) {
+			if ((peer_keys) && (!hosts[h].has_peer_key)) {
+				fprintf(stderr, "--peer-keys: host %s has no key. Use --host address[:port]=<64 hex characters> (the host's public key, see --show-pubkey)\n", hosts[h].hostname);
+				exit(1);
+			}
+			if ((!peer_keys) && (hosts[h].has_peer_key)) {
+				fprintf(stderr, "--host %s: a public key is only used with --peer-keys; add --peer-keys, or remove the key\n", hosts[h].hostname);
+				exit(1);
+			}
+			if ((peer_keys) && (!memcmp(hosts[h].peer_key, public_key, 32))) {
+				fprintf(stderr, "--host %s is configured with this node's own public key\n", hosts[h].hostname);
+				exit(1);
+			}
+		}
+		if (peer_keys) {
+			char hex[65];
+			keyHex(public_key, hex);
+			fprintf(stderr, "key mode: one key per node (--peer-keys). This node's public key: %s\n", hex);
+			for (h = 0; h < clients; h ++) {
+				keyHex(hosts[h].peer_key, hex);
+				fprintf(stderr, "  %s:%i is pinned to key %.16s...\n", hosts[h].hostname, hosts[h].port, hex);
+			}
+			if (!clients)
+				fprintf(stderr, "warning: no --host given: with --peer-keys only configured hosts are accepted, so nobody can connect\n");
+		} else {
+			fprintf(stderr, "key mode: one shared key for all nodes\n");
+		}
+	}
 
 	if (genLocalKey(local_private_key, local_public_key)) {
 		fprintf(stderr, "Error generating local key pair.\n\n");
